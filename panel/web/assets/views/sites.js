@@ -232,7 +232,7 @@ async function openDetail(id, ctx) {
   }
 
   const drawer = ui.openDrawer({
-    title: ui.esc(detail.name),
+    title: detail.name,
     subtitle: `<span class="mono">${ui.esc(detail.domain)}</span> · ${ui.esc(detail.slug)}`,
     body: `
       <div class="tabs">
@@ -357,7 +357,7 @@ async function openDetail(id, ctx) {
         <div class="list-item mb">
           <div class="grow">
             <div class="cell-main mono">${ui.esc(c.domain)}</div>
-            <div class="cell-sub">${ui.esc(c.issuer || '')} · 到期 ${ui.fmtDate(c.notAfter, false)}（${c.daysLeft ?? '—'} 天）</div>
+            <div class="cell-sub">${ui.esc(c.issuer || '')} · 到期 ${ui.fmtDate(c.notAfter, false)}（${ui.esc(c.daysLeft ?? '—')} 天）</div>
             ${c.lastError ? `<div class="cell-sub" style="color:#ff8b84">${ui.esc(c.lastError)}</div>` : ''}
           </div>
           <div class="inline">
@@ -412,7 +412,7 @@ async function issueCert(site, ctx, closeDrawer) {
   const canWrite = true;
   const { node, close } = ui.openModal({
     title: '申请 SSL 证书',
-    subtitle: `站点 ${site.domain}`,
+    subtitle: `站点 ${ui.esc(site.domain)}`,
     body: `
       <div class="field"><label>域名（逗号分隔）</label>
         <input class="input" data-f="domains" value="${ui.esc(site.domains.join(', '))}" /></div>

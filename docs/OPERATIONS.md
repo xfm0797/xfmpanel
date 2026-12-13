@@ -138,6 +138,7 @@ curl -s http://127.0.0.1:8787/api/v1/system/health | jq '.panel,.agent'
 | `security.loginMaxAttempts` | `5` | 登录限流阈值（1–20） |
 | `ops.taskRetentionDays` | `30` | 任务与任务事件清理（1–365） |
 | `ops.backupRetentionDays` | `30` | 备份文件与记录清理（1–3650） |
+| `ops.auditRetentionDays` | `180` | 审计日志清理（1–3650），覆盖 `XFMP_AUDIT_RETENTION_DAYS` 默认值 |
 | `ops.backupBeforeDelete` | `true` | 删除站点时是否先打包 |
 | `site.defaultAppType` / `defaultPhpVersion` / `defaultRewrite` | `php` / `8.3` / `none` | 新建站点未显式传参时 |
 | `notify.webhookUrl` | 空 | 新告警产生时异步 POST |
@@ -145,6 +146,18 @@ curl -s http://127.0.0.1:8787/api/v1/system/health | jq '.panel,.agent'
 低内存机型（`XFMP_LOW_MEMORY=1`，安装脚本在 ≤1G 内存时自动写入）会把任务并发降为 1、新站点默认 `pm.max_children=3`、`memory_limit=128M`，并自动配置 1GB swap 与 Node 堆上限。扩容后可用 `install.sh --no-low-memory` 恢复标准配置，详见 [DEPLOYMENT.md](DEPLOYMENT.md) 2.5。
 
 设置值有类型与范围校验，非法值会被接口拒绝（422），不会写库。生产环境里 `XFMP_TRUST_PROXY` 只在面板确实位于可信反代之后时设为 `1`，否则伪造 `X-Forwarded-For` 可绕过限流并污染审计 IP。
+
+敏感设置加密落盘：键名以 `password`/`passwd`/`pwd`/`secret`/`token`/`apikey` 结尾的设置（如通知 webhook 密钥）以 `XFMP_SECRET_KEY` 加密后写入 `settings` 表，读取时解密；审计 `detail` 中敏感值记为 `***`。面板日志 `panel.log` 经 `panel/src/lib/scrub.js` 脱敏：证书私钥块（`-----BEGIN … PRIVATE KEY-----`）、长 hex/base64 token 等会被替换为 `***`。
+
+可调环境变量（写入 `/etc/xfmpanel/panel.env`，**重启面板生效**）：
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `XFMP_AGENT_RETRY` | `2` | agent 调用失败重试次数 |
+| `XFMP_AGENT_RETRY_BASE_MS` | `300` | 重试指数退避基数（ms） |
+| `XFMP_TASK_QUEUE_DEGRADED_QUEUED` | `10` | `/system/health` 标记 `degraded` 的排队任务数阈值 |
+| `XFMP_TASK_QUEUE_DEGRADED_AGE_SEC` | `300` | 标记 `degraded` 的最老排队秒数阈值 |
+| `XFMP_AUDIT_RETENTION_DAYS` | `180` | 审计日志保留天数（可被 `ops.auditRetentionDays` 设置覆盖） |
 
 ## 5. 监控与告警
 
@@ -154,14 +167,16 @@ curl -s http://127.0.0.1:8787/api/v1/system/health | jq '.panel,.agent'
 
 ```json
 {
+  "status": "ok",
   "panel": "ok",
   "agent": { "ok": true, "mode": "unix", "latencyMs": 1 },
   "db": "ok",
-  "uptimeSec": 3600
+  "uptimeSec": 3600,
+  "tasks": { "queued": 0, "running": 1, "oldestQueuedSec": 0 }
 }
 ```
 
-`agent.ok=false` 时页面仍能打开，但所有变更操作都会失败，按第 12 节排查。
+`agent.ok=false` 时页面仍能打开，但所有变更操作都会失败，按第 12 节排查。当任务队列积压（`queued ≥ XFMP_TASK_QUEUE_DEGRADED_QUEUED`，默认 10，或最老排队 `≥ XFMP_TASK_QUEUE_DEGRADED_AGE_SEC`，默认 300s）时 `status=degraded` 并附 `degradedReason`，但 HTTP 仍为 200——这是为了避免误伤探活，此时应去任务中心查看积压任务。
 
 ### 指标
 
@@ -221,7 +236,7 @@ curl -s -b 'xfm_sid=<session>' 'http://127.0.0.1:8787/api/v1/alerts?open=1'
 
 1. 打开任务详情，读最后一条 `error` 与日志尾部
 2. 判断是环境问题（apt 锁、端口占用、DNS）还是配置问题（nginx -t、证书路径）
-3. 修复后从原入口重试；不要直接改 nginx/php 落盘文件，下一次「应用配置」会覆盖
+3. 修复后从原入口重试，或调用 `POST /tasks/:id/retry`——失败/超时任务会自动复用上次加密暂存的敏感入参（如证书私钥），无需重传；不要直接改 nginx/php 落盘文件，下一次「应用配置」会覆盖
 
 ## 7. 证书运维
 
@@ -331,7 +346,7 @@ sudo npm run reset-admin -- --user admin --password 'NewPass1234'
 | --- | --- | --- |
 | 任务与任务事件 | 30 天 | `ops.taskRetentionDays` |
 | 证书巡检记录 | 90 天 | `XFMP_CERT_CHECK_RETENTION_DAYS` |
-| 审计日志 | 180 天 | `XFMP_AUDIT_RETENTION_DAYS` |
+| 审计日志 | 180 天 | `ops.auditRetentionDays`（设置覆盖 `XFMP_AUDIT_RETENTION_DAYS`）；归档用 `GET /api/v1/audit/export` 导出 CSV/JSONL |
 | 站点备份 | 30 天 | `ops.backupRetentionDays` |
 | 过期会话 | 过期后 24 小时 | 固定策略 |
 | 登录限流记录 | 锁定期结束后清理；未锁定的 24 小时后清理 | 固定策略 |

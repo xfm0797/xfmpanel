@@ -41,7 +41,7 @@ export async function render(el, ctx) {
             <td>${ui.badge(c.status)}${c.lastError ? `<div class="cell-sub" style="color:#ff8b84" title="${ui.esc(c.lastError)}">失败原因</div>` : ''}</td>
             <td class="small">
               <div>${ui.fmtDate(c.notAfter, false)}</div>
-              <div class="cell-sub">${c.daysLeft === null ? '—' : c.daysLeft < 0 ? `已过期 ${-c.daysLeft} 天` : `剩余 ${c.daysLeft} 天`}</div>
+              <div class="cell-sub">${c.daysLeft === null ? '—' : c.daysLeft < 0 ? `已过期 ${ui.esc(-c.daysLeft)} 天` : `剩余 ${ui.esc(c.daysLeft)} 天`}</div>
             </td>
             <td class="small">${c.autoRenew ? '<span class="badge ok">开启</span>' : '<span class="badge muted">关闭</span>'}</td>
             <td class="actions">

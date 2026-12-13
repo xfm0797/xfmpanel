@@ -17,6 +17,7 @@ import { handlers } from './handlers.js';
 import { config } from '../config.js';
 import { getSetting } from '../db/seed.js';
 import { encryptSecret, decryptSecret } from '../lib/secret-store.js';
+import { SECRET_KEYS, scrubSecrets } from '../lib/scrub.js';
 
 const log = createLogger('tasks');
 
@@ -24,24 +25,18 @@ const listeners = new Map(); // taskId -> Set<fn>
 const seqs = new Map(); // taskId -> last seq
 const running = new Set();
 
-// 任一层级出现这些字段都视为敏感：不落库、不对外暴露。
-const SECRET_KEYS = new Set([
-  'certPem', 'keyPem', 'chainPem', 'privateKey',
-  'password', 'credentials', 'secret', 'token',
-]);
+// 长耗时任务类型的更宽容默认超时（毫秒）；其余走 config.taskTimeoutMs。
+// 可被 settings 表的 task.timeout.<type>（毫秒）覆盖。
+const TASK_TIMEOUT_OVERRIDES = {
+  'site.backup': 120 * 60 * 1000,
+  'cert.issue': 45 * 60 * 1000,
+  'runtime.install': 60 * 60 * 1000,
+};
 
-/** 深拷贝并移除敏感字段（用于对外 DTO 与结果落库前清洗） */
-function scrubSecrets(value) {
-  if (Array.isArray(value)) return value.map(scrubSecrets);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (SECRET_KEYS.has(k)) continue;
-      out[k] = scrubSecrets(v);
-    }
-    return out;
-  }
-  return value;
+function taskTimeoutMsFor(type) {
+  const override = Number(getSetting(`task.timeout.${type}`, 0));
+  if (Number.isFinite(override) && override > 0) return override;
+  return TASK_TIMEOUT_OVERRIDES[type] ?? config.taskTimeoutMs;
 }
 
 // 仅在内存中暂存敏感字段：DB 保存脱敏 payload，执行时再合并回来。
@@ -280,6 +275,56 @@ export function cancelTask(id, actor) {
   return getTask(id);
 }
 
+/**
+ * 手动重试失败/已取消的任务：以原 payload 重新入队一个新任务，原任务保留为
+ * 失败历史。失败任务的秘密仍加密保留在 task_secrets（executeTask 失败路径不清除），
+ * 重试时解密并迁移到新任务复用；无秘密时 secretsReused=false，前端需重传敏感参数
+ * （如 cert.upload 重新选文件）。
+ */
+export function retryTask(id, actor) {
+  const db = getDb();
+  const row = db.get('SELECT * FROM tasks WHERE id = ?', [id]);
+  if (!row) throw errors.notFound('任务不存在');
+  if (!['failed', 'canceled'].includes(row.status)) {
+    throw errors.conflict('仅失败或已取消的任务可以重试');
+  }
+
+  const cleanPayload = parseJson(row.payload, {});
+  // 尝试解密原任务保留的秘密：失败任务保留，取消任务已被 cancelTask 清除
+  let secrets = null;
+  const secretRow = db.get('SELECT data FROM task_secrets WHERE task_id = ?', [id]);
+  if (secretRow) {
+    try {
+      const parsed = JSON.parse(decryptSecret(secretRow.data));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) secrets = parsed;
+    } catch (err) {
+      log.warn(`任务 ${id} 重试时秘密解密失败，按无秘密重试：${err.message}`);
+    }
+  }
+  const payload = secrets ? { ...cleanPayload, ...secrets } : { ...cleanPayload };
+
+  // createTask 负责同目标并发冲突校验（已有进行中任务则抛 TASK_CONFLICT），
+  // 并把秘密重新抽取、加密落盘到新任务 id 下。
+  const newTask = createTask({
+    type: row.type,
+    title: row.title,
+    targetType: row.target_type,
+    targetId: row.target_id,
+    payload,
+    createdBy: actor?.id ?? row.created_by,
+    priority: row.priority,
+  });
+
+  // 秘密已迁移到新任务，清除原任务的秘密行，避免失败任务长期滞留敏感数据
+  if (secretRow) db.run('DELETE FROM task_secrets WHERE task_id = ?', [id]);
+
+  const original = getTask(id);
+  if (original) {
+    pushEvent(original, 'info', `任务被 ${actor?.username || 'system'} 重试，新任务 ${newTask.id}`);
+  }
+  return { ...newTask, retriedFrom: id, secretsReused: Boolean(secrets) };
+}
+
 /** 取消排队任务后，把尚未被 agent 修改的对象恢复到一致状态 */
 function rollbackCanceledTask(task) {
   const db = getDb();
@@ -342,6 +387,7 @@ function notifyFinished(taskId) {
 }
 
 async function executeTask(task) {
+  const controller = new AbortController();
   const ctx = {
     task,
     log: (level, msg) => pushEvent(task, level, msg),
@@ -350,26 +396,63 @@ async function executeTask(task) {
       getDb().run('UPDATE tasks SET progress = ? WHERE id = ?', [value, task.id]);
       pushEvent(task, 'info', msg ? `[${value}%] ${msg}` : `进度 ${value}%`);
     },
-    signal: null,
+    signal: controller.signal,
   };
 
+  // 超时保护：handler 卡死会永久占用 running 槽。超时后 abort signal（经
+  // agentHooks 传到 exec，由进程组 kill 终止子进程），并把任务标记失败。
+  const timeoutMs = taskTimeoutMsFor(task.type);
+  let timer = null;
+  const timeoutP = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(
+        new Error(`任务执行超时（${Math.round(timeoutMs / 1000)}s），已自动终止`),
+        { code: 'TASK_TIMEOUT' },
+      ));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  // handler 自身的 promise：超时后它可能因 abort 抛错，需吞掉避免 unhandledRejection；
+  // 非超时场景的正常错误则向上抛出，交给外层 catch 落库。
+  const handlerP = handlers[task.type](ctx).catch((err) => {
+    if (controller.signal.aborted) {
+      log.debug(`任务 ${task.id} handler 在取消后结束`, { message: err?.message });
+      return undefined;
+    }
+    throw err;
+  });
+
+  let succeeded = false;
   try {
     pushEvent(task, 'info', `任务开始：${task.title}`);
-    const result = await handlers[task.type](ctx);
+    const result = await Promise.race([handlerP, timeoutP]);
+    if (timer) { clearTimeout(timer); timer = null; }
+    // 竞态：handler 晚到的结果不能覆盖超时已写入的 failed 状态
+    if (controller.signal.aborted) return;
     getDb().run(
       'UPDATE tasks SET status = ?, progress = 100, result = ?, finished_at = ? WHERE id = ?',
       ['success', JSON.stringify(scrubSecrets(result ?? null)), nowIso(), task.id],
     );
+    succeeded = true;
     pushEvent(task, 'success', '任务完成');
   } catch (err) {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (err && err.code === 'TASK_TIMEOUT') {
+      controller.abort();
+      log.warn(`任务 ${task.id} (${task.type}) 执行超时（${timeoutMs}ms），已标记失败并终止`);
+    } else {
+      log.error(`任务 ${task.id} (${task.type}) 失败`, { message: err?.message, stack: err?.stack });
+    }
     getDb().run(
       'UPDATE tasks SET status = ?, error = ?, finished_at = ? WHERE id = ?',
-      ['failed', String(err.message || err).slice(0, 2000), nowIso(), task.id],
+      ['failed', String((err && err.message) || err).slice(0, 2000), nowIso(), task.id],
     );
-    pushEvent(task, 'error', `任务失败：${err.message || err}`);
-    log.error(`任务 ${task.id} (${task.type}) 失败`, { message: err.message, stack: err.stack });
+    pushEvent(task, 'error', `任务失败：${(err && err.message) || err}`);
   } finally {
-    clearTaskSecrets(task.id);
+    if (timer) clearTimeout(timer);
+    // 失败/超时保留加密落盘的秘密，供手动重试复用；仅成功后清除。
+    if (succeeded) clearTaskSecrets(task.id);
     running.delete(task.id);
     notifyFinished(task.id);
   }
@@ -473,10 +556,38 @@ export function cleanupOldTasks() {
 }
 
 export function taskStats() {
-  const rows = getDb().all('SELECT status, COUNT(*) c FROM tasks GROUP BY status');
+  const db = getDb();
+  const rows = db.all('SELECT status, COUNT(*) c FROM tasks GROUP BY status');
   const out = { queued: 0, running: 0, success: 0, failed: 0, canceled: 0 };
   for (const r of rows) out[r.status] = Number(r.c);
+  const oldest = db.get("SELECT MIN(created_at) AS t FROM tasks WHERE status = 'queued'");
+  out.oldestQueuedSec = oldest?.t
+    ? Math.max(0, Math.round((Date.now() - new Date(oldest.t).getTime()) / 1000))
+    : 0;
   return out;
+}
+
+/** 队列是否达到降级阈值：排队数过多，或最老排队任务等待过久 */
+export function taskQueueDegraded(stats) {
+  return (
+    Number(stats?.queued) >= config.taskQueueDegradedQueued ||
+    Number(stats?.oldestQueuedSec) >= config.taskQueueDegradedAgeSec
+  );
+}
+
+/** 健康检查用的任务队列快照：指标 + 是否降级（不直接抛 500，避免误伤探活） */
+export function taskHealth() {
+  const stats = taskStats();
+  const degraded = taskQueueDegraded(stats);
+  return {
+    queued: stats.queued,
+    running: stats.running,
+    oldestQueuedSec: stats.oldestQueuedSec,
+    degraded,
+    degradedReason: degraded
+      ? `队列积压：queued=${stats.queued}（阈值 ${config.taskQueueDegradedQueued}），最老等待 ${stats.oldestQueuedSec}s（阈值 ${config.taskQueueDegradedAgeSec}s）`
+      : '',
+  };
 }
 
 export { pushEvent };

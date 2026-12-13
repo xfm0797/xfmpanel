@@ -27,6 +27,8 @@ export async function render(el, ctx) {
           <input class="input" type="number" min="1" max="365" data-k="ops.taskRetentionDays" value="${ui.esc(s['ops.taskRetentionDays'] || '30')}" ${disabled} /></div>
         <div class="field"><label>备份保留天数</label>
           <input class="input" type="number" min="1" max="3650" data-k="ops.backupRetentionDays" value="${ui.esc(s['ops.backupRetentionDays'] || '30')}" ${disabled} /></div>
+        <div class="field"><label>审计日志保留天数</label>
+          <input class="input" type="number" min="1" max="3650" data-k="ops.auditRetentionDays" value="${ui.esc(s['ops.auditRetentionDays'] || '180')}" ${disabled} /></div>
         <div class="row">
           <div class="field"><label>登录会话有效期（小时）</label>
             <input class="input" type="number" min="1" max="168" data-k="security.sessionTtlHours" value="${ui.esc(s['security.sessionTtlHours'] || '12')}" ${disabled} /></div>

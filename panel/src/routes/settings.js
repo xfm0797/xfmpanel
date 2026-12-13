@@ -4,7 +4,7 @@
  */
 
 import { perm } from '../http/security.js';
-import { getSettings, setSetting } from '../db/seed.js';
+import { getSettings, setSetting, isSensitiveSettingKey } from '../db/seed.js';
 import { errors } from '../lib/errors.js';
 import { AUDIT_ACTIONS } from '../../../shared/protocol.js';
 import { assertEnum, assertInt } from '../../../shared/validate.js';
@@ -22,6 +22,7 @@ const SCHEMA = {
   'security.loginMaxAttempts': { type: 'int', min: 1, max: 20 },
   'ops.taskRetentionDays': { type: 'int', min: 1, max: 365 },
   'ops.backupRetentionDays': { type: 'int', min: 1, max: 3650 },
+  'ops.auditRetentionDays': { type: 'int', min: 1, max: 3650 },
   'ops.backupBeforeDelete': { type: 'bool' },
   'notify.webhookUrl': { type: 'url', optional: true },
 };
@@ -44,7 +45,8 @@ export function registerSettingsRoutes(app) {
     }
     ctx.audit(AUDIT_ACTIONS.SETTINGS_UPDATE, {
       resource: 'settings',
-      detail: { keys: changed, values: Object.fromEntries(changed.map((k) => [k, patch[k]])) },
+      // 敏感字段不在审计明细里留明文（settings 表已加密落盘），统一遮蔽为 ***
+      detail: { keys: changed, values: Object.fromEntries(changed.map((k) => [k, isSensitiveSettingKey(k) ? '***' : patch[k]])) },
     });
     return { settings: getSettings(), changed };
   });

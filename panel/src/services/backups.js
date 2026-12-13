@@ -2,6 +2,8 @@
  * 备份保留策略：按 ops.backupRetentionDays 清理 agent 磁盘文件与 backups 记录。
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { getDb, parseJson, paging } from '../db/index.js';
 import { getSetting } from '../db/seed.js';
 import { config } from '../config.js';
@@ -27,7 +29,12 @@ export function listBackups(query = {}) {
      FROM backups ${clause} ORDER BY id DESC LIMIT ? OFFSET ?`,
     [...params, size, offset],
   );
-  const items = rows.map((r) => ({
+  const items = rows.map(mapBackup);
+  return { items, total, page, size };
+}
+
+function mapBackup(r) {
+  return {
     id: r.id,
     siteId: r.site_id,
     siteSlug: r.site_slug,
@@ -36,9 +43,20 @@ export function listBackups(query = {}) {
     path: r.path,
     sizeBytes: r.size_bytes,
     status: r.status,
+    // 文件存在性：磁盘可能被外部清理（如过期回收），仅标记不报错
+    fileExists: Boolean(r.path) && fs.existsSync(r.path),
     createdAt: r.created_at,
-  }));
-  return { items, total, page, size };
+  };
+}
+
+/** 按 id 取单条备份（含 fileExists 标记），不存在返回 null */
+export function getBackup(id) {
+  const row = getDb().get(
+    `SELECT id, site_id, site_slug, site_name, site_domains, path, size_bytes, status, created_at
+     FROM backups WHERE id = ?`,
+    [Number(id)],
+  );
+  return row ? mapBackup(row) : null;
 }
 
 export async function cleanupOldBackups() {

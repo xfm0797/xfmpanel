@@ -96,8 +96,8 @@ function row(t) {
     </td>
     <td>${ui.badge(t.status)}${t.error ? `<div class="cell-sub" style="color:#ff8b84" title="${ui.esc(t.error)}">查看日志 →</div>` : ''}</td>
     <td style="min-width:120px;max-width:150px">
-      <div class="progress"><span style="width:${t.progress || 0}%"></span></div>
-      <div class="cell-sub">${t.progress || 0}%</div>
+      <div class="progress"><span style="width:${ui.esc(t.progress || 0)}%"></span></div>
+      <div class="cell-sub">${ui.esc(t.progress || 0)}%</div>
     </td>
     <td class="small faint nowrap">${ui.fmtDate(t.createdAt)}</td>
     <td class="small faint nowrap">${cost}</td>

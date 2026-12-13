@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
+import { maskSecrets, maskStringSecrets } from './scrub.js';
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40, silent: 99 };
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -46,12 +47,14 @@ function write(level, module, message, extra) {
   const min = LEVELS[String(process.env.XFMP_LOG_LEVEL || 'info').toLowerCase()] ?? 20;
   if (LEVELS[level] < min) return;
 
+  // 落盘与控制台统一脱敏：结构化 extra 递归掩码，message 里的 key=value 也遮蔽
+  const maskedExtra = extra && Object.keys(extra).length ? maskSecrets(extra) : null;
   const entry = {
     t: new Date().toISOString(),
     level,
     module,
-    msg: message,
-    ...(extra && Object.keys(extra).length ? { ctx: extra } : {}),
+    msg: maskStringSecrets(message),
+    ...(maskedExtra ? { ctx: maskedExtra } : {}),
   };
   const line = `${JSON.stringify(entry)}\n`;
 
@@ -63,8 +66,8 @@ function write(level, module, message, extra) {
 
   if (config.isDev || LEVELS[level] >= LEVELS.warn) {
     const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
-    fn(`[${entry.t}] ${level.toUpperCase()} ${module} - ${message}`,
-      extra && Object.keys(extra).length ? extra : '');
+    fn(`[${entry.t}] ${level.toUpperCase()} ${module} - ${entry.msg}`,
+      maskedExtra || '');
   }
 }
 

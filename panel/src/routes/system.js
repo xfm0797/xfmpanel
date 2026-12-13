@@ -6,7 +6,7 @@ import { perm } from '../http/security.js';
 import { callAgent, agentHealth } from '../services/agent.js';
 import { siteStats } from '../services/sites.js';
 import { certStats } from '../services/certs.js';
-import { taskStats } from '../services/tasks.js';
+import { taskStats, taskHealth } from '../services/tasks.js';
 import { openAlertCount } from '../services/alerts.js';
 import { runtimeHealth } from '../services/runtimes.js';
 import { metricsSnapshot } from '../services/metrics.js';
@@ -22,11 +22,20 @@ let infoCache = { at: 0, data: null };
 export function registerSystemRoutes(app) {
   app.get('/api/v1/system/health', async (ctx) => {
     const agent = await agentHealth();
+    const tasks = taskHealth();
     return {
+      // panel/agent/db 各自状态不变；队列积压时整体标记 degraded（仍 200，避免误伤探活）
+      status: tasks.degraded ? 'degraded' : 'ok',
       panel: 'ok',
       agent,
       uptimeSec: Math.round(process.uptime()),
       db: dbCheck(),
+      tasks: {
+        queued: tasks.queued,
+        running: tasks.running,
+        oldestQueuedSec: tasks.oldestQueuedSec,
+      },
+      ...(tasks.degraded ? { degradedReason: tasks.degradedReason } : {}),
       // 未登录也返回最小信息，便于探活；详细数据需要登录
       time: new Date().toISOString(),
     };

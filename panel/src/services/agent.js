@@ -34,6 +34,15 @@ function sign(secret, { id, op, ts, nonce, args }) {
   return hmacSha256(secret, [id, op, ts, nonce, JSON.stringify(args ?? {})].join('.'));
 }
 
+/** 幂等读操作：瞬时失败（连接失败/超时/提前关闭）可安全重试，不会产生副作用 */
+const IDEMPOTENT_READ_OPS = new Set([
+  'system.ping', 'system.info', 'system.metrics',
+  'dns.check', 'cert.inspect', 'service.status',
+  'site.log.tail', 'site.usage',
+]);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
  * 调用 agent 操作。
  * @param {string} op
@@ -41,7 +50,7 @@ function sign(secret, { id, op, ts, nonce, args }) {
  * @param {{onLog?:Function, onProgress?:Function, timeoutMs?:number, signal?:AbortSignal}} hooks
  */
 export async function callAgent(op, args = {}, hooks = {}) {
-  const { onLog, onProgress, timeoutMs = config.agentTimeoutMs, signal } = hooks;
+  const { signal } = hooks;
 
   if (config.agentMode === 'stub') {
     return stubCall(op, args, hooks);
@@ -53,6 +62,28 @@ export async function callAgent(op, args = {}, hooks = {}) {
       message: '未找到 agent 通信密钥，请检查 /etc/xfmpanel/agent.secret',
     });
   }
+
+  // 仅幂等读重试：写操作重试可能重复执行副作用；AGENT_REJECTED / TASK_CONFLICT 不重试。
+  const maxAttempts = IDEMPOTENT_READ_OPS.has(op) ? Math.max(1, config.agentRetryCount + 1) : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new HttpError('TASK_CONFLICT', { message: '任务已取消' });
+    }
+    try {
+      return await callAgentOnce(op, args, hooks, secret);
+    } catch (err) {
+      const retryable = err && err.code === 'AGENT_UNAVAILABLE';
+      if (!retryable || attempt === maxAttempts - 1) throw err;
+      const backoff = config.agentRetryBaseMs * Math.pow(2, attempt);
+      log.warn(`agent 调用瞬时失败，${backoff}ms 后重试`, { op, attempt: attempt + 1, maxAttempts, message: err.message });
+      await sleep(backoff);
+    }
+  }
+}
+
+/** 单次 agent 调用：建立 socket、收发帧。瞬时失败由外层 callAgent 决定是否重试。 */
+async function callAgentOnce(op, args = {}, hooks = {}, secret) {
+  const { onLog, onProgress, timeoutMs = config.agentTimeoutMs, signal } = hooks;
 
   const id = uuid();
   const ts = Date.now();

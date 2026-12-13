@@ -21,6 +21,7 @@ sites 1──n site_domains
 sites 1──n certificates 1──n cert_checks
 sites 1──n backups
 tasks 1──n task_events
+tasks 1──1 task_secrets (加密暂存，成功/取消后清除，失败保留供重试)
 runtimes (独立，按 kind+version 唯一)
 alerts / settings / login_throttle (独立)
 ```
@@ -251,6 +252,18 @@ settings 允许的键（白名单，服务层 clamp）：
 
 用于回溯"为什么没有自动续期"这类问题。
 
+### 2.15 task_secrets — 任务秘密（加密暂存）
+
+| 字段 | 说明 |
+| --- | --- |
+| task_id | PK，FK→tasks(id) CASCADE |
+| payload_cipher | 以 `XFMP_SECRET_KEY` 加密的敏感入参（AES-256-GCM，带 `enc:` 前缀） |
+| created_at | 写入时间 |
+
+- 仅在任务创建时按需写入（例如上传证书的私钥、重置 SSH 私钥等），敏感字段不落 `tasks.payload`。
+- 任务**成功或取消后清除**该行；**失败/超时的任务会保留**，供 `POST /tasks/:id/retry` 解密复用（重试成功后迁移到新任务并清除原行）。
+- 密钥来源同会话/设置加密：`XFMP_SECRET_KEY`；未设置时面板首次启动生成并持久化 `data/secret.key`。
+
 ## 3. 状态机汇总
 
 ```
@@ -307,7 +320,7 @@ systemctl start xfmpanel-panel
 | 表 | 增长源 | 策略 |
 | --- | --- | --- |
 | task_events | 每任务几十~几百行 | 随任务按 `taskRetentionDays`（默认 30 天）级联删除 |
-| audit_logs | 每次写操作一行 | 建议每年归档一次（导出 CSV 后删除旧记录） |
+| audit_logs | 每次写操作一行 | 每 12 小时按 `ops.auditRetentionDays`（默认 180，可被设置覆盖 `XFMP_AUDIT_RETENTION_DAYS`）清理；归档用 `GET /audit/export` 导出 CSV/JSONL |
 | cert_checks | 每证书每 6 小时一行 | 可定期删除 90 天前记录 |
 | sessions | 每次登录一行 | 每日清理过期 24h 以上 |
 

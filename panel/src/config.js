@@ -79,6 +79,9 @@ export const config = Object.freeze({
   agentSecretFile: env('XFMP_AGENT_SECRET_FILE', isDev ? path.join(devDataDir, 'agent.secret') : PATHS.AGENT_SECRET),
   agentTimeoutMs: int('XFMP_AGENT_TIMEOUT_MS', 15 * 60 * 1000),
   agentSecret: env('XFMP_AGENT_SECRET', ''),
+  // 幂等读操作瞬时失败（连接/超时/提前关闭）的重试次数与退避基数（指数）。
+  agentRetryCount: int('XFMP_AGENT_RETRY', 2),
+  agentRetryBaseMs: int('XFMP_AGENT_RETRY_BASE_MS', 300),
 
   // 安全
   bootstrapAdminPassword: env('XFMP_ADMIN_PASSWORD', ''),
@@ -89,7 +92,13 @@ export const config = Object.freeze({
   // 任务
   taskConcurrency: int('XFMP_TASK_CONCURRENCY', lowMemory ? 1 : 2),
   taskPollMs: int('XFMP_TASK_POLL_MS', 1000),
+  // 单个任务执行上限：防止 handler 卡死永久占用 running 槽。可按类型在 settings
+  // 里用 task.timeout.<type>（毫秒）覆盖；备份/签发等长任务有更宽容的内置默认。
+  taskTimeoutMs: int('XFMP_TASK_TIMEOUT_MS', 30 * 60 * 1000),
   taskRetentionDays: int('XFMP_TASK_RETENTION_DAYS', 30),
+  // 任务队列积压降级阈值：超过则 /health 标记 degraded（仍返回 200，不触发探活失败）
+  taskQueueDegradedQueued: int('XFMP_TASK_QUEUE_DEGRADED_QUEUED', 10),
+  taskQueueDegradedAgeSec: int('XFMP_TASK_QUEUE_DEGRADED_AGE_SEC', 300),
   backupRetentionDays: int('XFMP_BACKUP_RETENTION_DAYS', 30),
   certCheckRetentionDays: int('XFMP_CERT_CHECK_RETENTION_DAYS', 90),
   auditRetentionDays: int('XFMP_AUDIT_RETENTION_DAYS', 180),

@@ -316,13 +316,25 @@ data: {"status":"success","progress":100}
 
 仅 `queued/running` 可取消；运行中任务通过 `AbortController` 中断 agent 调用。
 
+### POST /tasks/:id/retry
+
+重试 `failed` / `canceled` 任务：用原任务的入参快照重新入队（同目标仍受互斥约束）。若原任务是**失败/超时**结束，其加密的任务秘密（如上传证书的私钥）会被保留，重试时解密后复用并迁移到新任务，无需重新上传敏感输入。
+
+- 权限：`task:write`（admin / owner）
+- 成功 200：返回新任务 DTO，额外字段 `retriedFrom`（原任务 ID）、`secretsReused`（是否复用了原任务秘密）
+- `success` 中的任务重试 → `409 CONFLICT`；任务不存在 → `404 NOT_FOUND`
+- `canceled` 任务的秘密已随取消清除，故 `secretsReused=false`，需在原入口重新提供敏感输入
+
 ## 7. 日志、系统、告警、用户、设置
 
 | 端点 | 说明 |
 | --- | --- |
+| `GET /backups?siteId=&status=&page=` | 站点备份列表，每项含 `fileExists`（磁盘文件是否仍存在） |
+| `GET /backups/:id/download` | 流式下载备份 tar.gz；文件已被清理返回 404 |
 | `GET /logs/panel?lines=&level=` | 面板 JSON 行日志尾部 |
 | `GET /logs/audit?action=&actor=&result=&page=` | 审计分页查询 |
-| `GET /system/health` | 无需登录的探活：`{ panel, agent, db, uptimeSec }` |
+| `GET /audit/export?format=csv\|jsonl&action=&actor=&result=&from=&to=` | 审计日志流式导出（CSV/JSONL），权限 `audit:read`，逐行写不缓冲全量 |
+| `GET /system/health` | 无需登录探活：`{ status, panel, agent, db, uptimeSec, tasks }`；队列积压时 `status=degraded`（仍 HTTP 200） |
 | `GET /system/overview` | 概览聚合：主机信息（含本机 IPv4/IPv6 地址）、服务健康、站点/证书/任务统计、未确认告警数 |
 | `GET /system/metrics` | 实时指标：CPU / 内存 / 磁盘 / 网络 + 最近 15 分钟序列（`refresh=1` 可强制立即采样） |
 | `GET /system/paths` | 关键路径与运行模式（排障用） |
@@ -365,6 +377,21 @@ data: {"status":"success","progress":100}
 - agent 不可用时返回 `available: false` 与 `error` 文案，`current`/`series` 可能为空，前端据此展示空状态。
 - CPU 与网络是增量指标，agent 侧每秒差分计算；面板侧不做任何系统探测。
 
+### 7.2 备份：列表与下载
+
+- `GET /backups` 返回的每项含 `fileExists`（布尔），标识备份文件是否仍在磁盘；已被清理策略删除的记录 `fileExists=false`，此时下载返回 404 而非空响应。
+- `GET /backups/:id/download` 以 `application/octet-stream` 流式返回文件，带 `Content-Disposition: attachment`。
+- 权限：`site:read`（所有角色）。
+
+### 7.3 审计日志导出
+
+`GET /audit/export`（权限 `audit:read`）逐行流式导出 `audit_logs`，不缓冲全量：
+
+- `format=csv`（默认）：首行表头 `at,action,actorName,actorId,resource,resourceId,result,ip,userAgent,detail`；字段含逗号/引号/换行时按 RFC 4180 加引号转义。
+- `format=jsonl`：每行一个 JSON 对象，`detail` 已解析为对象。
+- 过滤参数：`action`（前缀匹配）、`actor`（actor_name 精确）、`result`、`from`/`to`（`at` 范围）。
+- 响应头带 `Content-Disposition: attachment; filename="audit-logs-<时间戳>.<ext>"`，可直接 `curl -OJ` 保存。
+
 ## 8. curl 快速上手
 ```bash
 BASE=http://127.0.0.1:8787/api/v1
@@ -402,3 +429,5 @@ curl -s -b $JAR $BASE/sites/1/config | head -40
 | 任务并发 | 2（`XFMP_TASK_CONCURRENCY`） | `services/tasks.js` |
 | 同站点变更 | 串行（不允许并发任务） | `services/tasks.js` |
 | SSE 连接 | 每任务独立，最长 1 小时（nginx 侧） | `deploy/nginx/xfmpanel.conf` |
+| 任务队列降级标记 | queued ≥ `XFMP_TASK_QUEUE_DEGRADED_QUEUED`（默认 10）或最老排队 ≥ `XFMP_TASK_QUEUE_DEGRADED_AGE_SEC`（默认 300s）→ `/system/health` 返回 `status=degraded`（仍 200，避免误伤探活） | `services/tasks.js` |
+| agent 调用重试 | 失败重试 `XFMP_AGENT_RETRY`（默认 2）次，指数退避基数 `XFMP_AGENT_RETRY_BASE_MS`（默认 300ms） | `services/agent.js` |

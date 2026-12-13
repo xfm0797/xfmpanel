@@ -16,6 +16,18 @@ function sessionTtlHours() {
   return Number.isFinite(n) && n > 0 ? n : config.sessionTtlHours;
 }
 
+/** 单用户并发活跃会话上限：超过则撤销最旧的，防止会话无限累积 */
+function maxSessionsPerUser() {
+  const n = Number(getSetting('security.maxSessionsPerUser', 5));
+  return Number.isFinite(n) && n > 0 ? n : 5;
+}
+
+/** 会话绝对最大存活期（自创建起）：到期即使活跃也强制失效，避免滑动续期无限延长 */
+function sessionAbsoluteMaxHours() {
+  const n = Number(getSetting('security.sessionAbsoluteMaxHours', 7 * 24));
+  return Number.isFinite(n) && n > 0 ? n : 7 * 24;
+}
+
 export function createSession(userId, { ip = '', ua = '' } = {}) {
   const db = getDb();
   const token = randomToken(32);
@@ -28,6 +40,24 @@ export function createSession(userId, { ip = '', ua = '' } = {}) {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [sha256(token), userId, csrf, ip, ua, now.toISOString(), now.toISOString(), expires.toISOString()],
   );
+
+  // 单用户并发活跃会话上限：保留最新的 N 个，撤销更旧的（防会话无限累积）。
+  // 新会话 created_at 最新，按 DESC 排在最前，会被保留。
+  const max = maxSessionsPerUser();
+  if (max > 0) {
+    const rows = db.all(
+      `SELECT id FROM sessions WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC, rowid DESC`,
+      [userId],
+    );
+    if (rows.length > max) {
+      const stale = rows.slice(max).map((r) => r.id);
+      const placeholders = stale.map(() => '?').join(',');
+      db.run(
+        `UPDATE sessions SET revoked_at = ? WHERE id IN (${placeholders}) AND revoked_at IS NULL`,
+        [now.toISOString(), ...stale],
+      );
+    }
+  }
 
   return { token, csrf, expiresAt: expires.toISOString() };
 }
@@ -42,13 +72,24 @@ export function findSession(token) {
     db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [nowIso(), id]);
     return null;
   }
+  // 绝对最大存活期：自创建起硬上限，到期即使持续活跃也强制失效
+  const absDeadline = new Date(row.created_at).getTime() + sessionAbsoluteMaxHours() * 3600 * 1000;
+  if (absDeadline < Date.now()) {
+    db.run('UPDATE sessions SET revoked_at = ? WHERE id = ?', [nowIso(), id]);
+    return null;
+  }
   return row;
 }
 
 export function touchSession(session) {
   const last = new Date(session.last_seen_at).getTime();
   if (Date.now() - last < TOUCH_INTERVAL_MS) return null;
-  const expires = new Date(Date.now() + sessionTtlHours() * 3600 * 1000).toISOString();
+  // 续期不得超过绝对存活上限：clamp 到 created_at + absoluteMax
+  const absDeadline = new Date(session.created_at).getTime() + sessionAbsoluteMaxHours() * 3600 * 1000;
+  let expiresMs = Date.now() + sessionTtlHours() * 3600 * 1000;
+  if (expiresMs > absDeadline) expiresMs = absDeadline;
+  if (expiresMs <= Date.now()) return null; // 已达绝对上限，不再续期（由 findSession 判定失效）
+  const expires = new Date(expiresMs).toISOString();
   getDb().run('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?', [
     nowIso(), expires, session.id,
   ]);

@@ -91,8 +91,8 @@ export const ROLES = {
       'site:read', 'site:write', 'site:delete',
       'runtime:read', 'runtime:write',
       'cert:read', 'cert:write',
-      'task:read', 'task:cancel',
-      'log:read', 'alert:read', 'alert:write',
+      'task:read', 'task:cancel', 'task:write',
+      'log:read', 'audit:read', 'alert:read', 'alert:write',
       'settings:read',
     ],
   },
@@ -103,12 +103,12 @@ export const ROLES = {
       'runtime:read',
       'cert:read', 'cert:write',
       'task:read',
-      'log:read', 'alert:read',
+      'log:read', 'audit:read', 'alert:read',
     ],
   },
   viewer: {
     label: '只读',
-    permissions: ['site:read', 'runtime:read', 'cert:read', 'task:read', 'log:read', 'alert:read'],
+    permissions: ['site:read', 'runtime:read', 'cert:read', 'task:read', 'log:read', 'audit:read', 'alert:read'],
   },
 };
 
@@ -154,4 +154,5 @@ export const AUDIT_ACTIONS = {
   USER_DELETE: 'user.delete',
   SETTINGS_UPDATE: 'settings.update',
   TASK_CANCEL: 'task.cancel',
+  TASK_RETRY: 'task.retry',
 };

@@ -118,13 +118,17 @@ function mountOverlay(html, { onClose } = {}) {
   return { node, close };
 }
 
+/**
+ * 打开模态框。title 为纯文本（自动转义）；subtitle / body / footer 为**原始 HTML**，
+ * 调用方必须对其中的动态内容自行调用 esc()，否则存在 XSS 风险。
+ */
 export function openModal({ title, subtitle = '', body = '', footer = '', width = 560 }) {
   const { node, close } = mountOverlay(`
     <div class="modal" style="width:min(${width}px,94vw)">
       <div class="modal-head">
         <div style="flex:1">
           <h2>${esc(title)}</h2>
-          ${subtitle ? `<div class="faint small">${esc(subtitle)}</div>` : ''}
+          ${subtitle ? `<div class="faint small">${subtitle}</div>` : ''}
         </div>
         <button class="btn btn-icon btn-ghost" data-close title="关闭">✕</button>
       </div>
@@ -165,6 +169,10 @@ export function confirmDialog({ title, message, confirmText = '确认', cancelTe
   });
 }
 
+/**
+ * 打开抽屉。title 为纯文本（自动转义）；subtitle / body / footer 为**原始 HTML**，
+ * 调用方必须对其中的动态内容自行调用 esc()，否则存在 XSS 风险。
+ */
 export function openDrawer({ title, subtitle = '', body = '', footer = '' }) {
   const { node, close } = mountOverlay(`
     <div class="drawer">
@@ -236,9 +244,9 @@ export function openTaskDrawer(task, { onFinished } = {}) {
         ${badge(task.status)}
         <span class="faint small">${esc(task.typeLabel || task.type)}</span>
       </div>
-      <div class="small faint" data-role="pct">${task.progress || 0}%</div>
+      <div class="small faint" data-role="pct">${esc(task.progress || 0)}%</div>
     </div>
-    <div class="progress mb"><span style="width:${task.progress || 0}%" data-role="bar"></span></div>
+    <div class="progress mb"><span style="width:${esc(task.progress || 0)}%" data-role="bar"></span></div>
     <pre class="log" data-role="log"></pre>
   `;
   const drawer = openDrawer({

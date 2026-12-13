@@ -66,7 +66,7 @@ export async function render(el, ctx) {
             <dt>主机名</dt><dd>${ui.esc(sys.hostname || '—')}</dd>
             <dt>系统 / 内核</dt><dd>${ui.esc(sys.distro || sys.os || '—')} · ${ui.esc(sys.kernel || '')}</dd>
             <dt>CPU</dt><dd class="truncate" title="${ui.esc(sys.cpu || '')}">${ui.esc(sys.cpu || '—')} × ${sys.cpuCores || 0}</dd>
-            <dt>负载</dt><dd>${(sys.loadavg || []).join(' / ') || '—'}</dd>
+            <dt>负载</dt><dd>${ui.esc((sys.loadavg || []).join(' / ') || '—')}</dd>
             <dt>访问地址</dt><dd class="mono small">${ui.esc(addrText)}</dd>
             <dt>运行时长</dt><dd>${ui.fmtDuration(sys.uptimeSec)}</dd>
           </dl>
@@ -109,7 +109,7 @@ export async function render(el, ctx) {
           <div class="list-item">
             <div class="grow"><div class="cell-main truncate mono">${ui.esc(c.domain)}</div>
               <div class="cell-sub">${ui.fmtDate(c.notAfter, false)} 到期${c.autoRenew ? ' · 自动续期' : ''}</div></div>
-            ${c.daysLeft < 0 ? '<span class="badge err">已过期</span>' : c.daysLeft <= 15 ? `<span class="badge warn">${c.daysLeft} 天</span>` : `<span class="badge ok">${c.daysLeft} 天</span>`}
+            ${c.daysLeft < 0 ? '<span class="badge err">已过期</span>' : c.daysLeft <= 15 ? `<span class="badge warn">${ui.esc(c.daysLeft)} 天</span>` : `<span class="badge ok">${ui.esc(c.daysLeft)} 天</span>`}
           </div>`).join('')}</div>` : '<div class="small faint mb">暂无临期证书</div>'}
         ${openAlerts.length ? `<div class="sec-title">未确认告警</div><div class="list">${openAlerts.map((a) => `
           <div class="list-item">

@@ -7,7 +7,7 @@
 
 import { perm } from '../http/security.js';
 import {
-  listTasks, getTask, getTaskEvents, onTaskEvent, cancelTask, taskStats,
+  listTasks, getTask, getTaskEvents, onTaskEvent, cancelTask, retryTask, taskStats,
 } from '../services/tasks.js';
 import { AUDIT_ACTIONS } from '../../../shared/protocol.js';
 import { errors } from '../lib/errors.js';
@@ -79,6 +79,14 @@ export function registerTaskRoutes(app) {
   app.post('/api/v1/tasks/:id/cancel', perm('task:cancel'), async (ctx) => {
     const task = cancelTask(ctx.params.id, ctx.user);
     ctx.audit(AUDIT_ACTIONS.TASK_CANCEL, { resource: 'task', resourceId: task.id });
+    return task;
+  });
+
+  app.post('/api/v1/tasks/:id/retry', perm('task:write'), async (ctx) => {
+    const task = retryTask(ctx.params.id, ctx.user);
+    ctx.audit(AUDIT_ACTIONS.TASK_RETRY, {
+      resource: 'task', resourceId: task.id, detail: { retriedFrom: task.retriedFrom },
+    });
     return task;
   });
 }

@@ -20,6 +20,7 @@ import { assertNoSymlink, ensureDir, writeAtomic, readTail, removeIfExists, Path
   from '../agent/src/lib/fs-safe.js';
 import { run, ExecError, execSignalStore } from '../agent/src/lib/exec.js';
 import { sha256 } from '../panel/src/lib/crypto.js';
+import { esc } from '../panel/web/assets/ui.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(__dirname, '..');
@@ -381,12 +382,134 @@ async function integration() {
     if (found) {
       ok('列表项 siteId 已置空但 slug 快照保留', found.siteId === null && found.siteSlug === slug);
       ok('列表项暴露文件路径', Boolean(found.path));
+
+      // P2-5: 文件存在性标记 + 下载端点
+      ok('列表项 fileExists=true（文件真实存在）', found.fileExists === true, JSON.stringify(found));
+      const dlNoAuth = await fetch(`${base}/api/v1/backups/${found.id}/download`);
+      ok('未登录下载备份返回 401', dlNoAuth.status === 401, `status=${dlNoAuth.status}`);
+      const dl = await fetch(`${base}/api/v1/backups/${found.id}/download`, { headers: { Cookie: api.cookie() } });
+      ok('登录后下载备份返回 200', dl.status === 200, `status=${dl.status}`);
+      ok('下载响应 Content-Disposition 为 attachment',
+        /attachment/i.test(dl.headers.get('content-disposition') || ''), dl.headers.get('content-disposition'));
+      const dlBuf = Buffer.from(await dl.arrayBuffer());
+      ok('下载内容与备份文件一致', dlBuf.toString('utf8') === `stub backup of ${slug}`, `len=${dlBuf.length}`);
+
+      // 删除磁盘文件后：fileExists 变 false，下载返回 404
+      fs.unlinkSync(found.path);
+      const blist2 = await api('/api/v1/backups');
+      const found2 = blist2.json?.data?.items?.find((x) => x.id === found.id);
+      ok('文件删除后列表 fileExists=false', found2 && found2.fileExists === false, JSON.stringify(found2));
+      const dl2 = await fetch(`${base}/api/v1/backups/${found.id}/download`, { headers: { Cookie: api.cookie() } });
+      ok('文件删除后下载返回 404', dl2.status === 404, `status=${dl2.status}`);
+      const dl3 = await fetch(`${base}/api/v1/backups/999999/download`, { headers: { Cookie: api.cookie() } });
+      ok('不存在的备份下载返回 404', dl3.status === 404, `status=${dl3.status}`);
     }
+
+    /* P3-3: 审计日志导出（CSV / JSONL 流式 + 权限 + 过滤） */
+    const expNoAuth = await fetch(`${base}/api/v1/audit/export`);
+    ok('未登录导出审计返回 401', expNoAuth.status === 401, `status=${expNoAuth.status}`);
+    const csv = await fetch(`${base}/api/v1/audit/export?format=csv`, { headers: { Cookie: api.cookie() } });
+    ok('登录导出审计 CSV 返回 200', csv.status === 200, `status=${csv.status}`);
+    ok('CSV Content-Type 为 text/csv', /text\/csv/.test(csv.headers.get('content-type') || ''));
+    ok('CSV Content-Disposition 为 attachment', /attachment/i.test(csv.headers.get('content-disposition') || ''));
+    const csvText = await csv.text();
+    const csvRows = csvText.split('\n').filter((l) => l.length > 0);
+    ok('CSV 首行是表头（含 at,action）', /^at,action/.test(csvRows[0] || ''), csvRows[0]);
+    ok('CSV 含数据行且出现 auth.login 动作', csvRows.length >= 2 && csvText.includes('auth.login'), `rows=${csvRows.length}`);
+    const jsonl = await fetch(`${base}/api/v1/audit/export?format=jsonl`, { headers: { Cookie: api.cookie() } });
+    const jlRows = (await jsonl.text()).split('\n').filter((l) => l.length > 0);
+    ok('JSONL 每行均可解析且带 action 字段', jlRows.length > 0 && jlRows.every((l) => { try { return typeof JSON.parse(l).action === 'string'; } catch { return false; } }), jlRows[0]);
+    const filt = await fetch(`${base}/api/v1/audit/export?format=jsonl&action=site`, { headers: { Cookie: api.cookie() } });
+    const fRows = (await filt.text()).split('\n').filter((l) => l.length > 0);
+    ok('action 前缀过滤仅返回匹配动作', fRows.every((l) => { try { return JSON.parse(l).action.startsWith('site'); } catch { return false; } }), fRows[0]);
 
     fs.rmSync(tmp, { recursive: true, force: true });
   } finally {
     try { dbConn?.close(); } catch {}
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+  }
+}
+
+/* ---------- 单元：任务执行超时兜底 ---------- */
+async function unitTaskTimeout() {
+  section('单元：任务执行超时兜底');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-to-'));
+  // 必须在动态 import panel 模块前设置 env：config 在模块加载时读取并冻结，之后缓存。
+  // 本段需先于任何 panel config 加载执行，因此排在 unitSecretStore 之前。
+  const envPrev = {};
+  for (const k of ['XFMP_DATA_DIR', 'XFMP_DB', 'XFMP_TASK_TIMEOUT_MS',
+    'XFMP_TASK_POLL_MS', 'XFMP_TASK_CONCURRENCY', 'XFMP_SECRET_KEY', 'XFMP_AGENT_MODE']) {
+    envPrev[k] = process.env[k];
+  }
+  process.env.XFMP_DATA_DIR = dir;
+  process.env.XFMP_DB = path.join(dir, 'test.db');
+  process.env.XFMP_TASK_TIMEOUT_MS = '500';
+  process.env.XFMP_TASK_POLL_MS = '25';
+  process.env.XFMP_TASK_CONCURRENCY = '1';
+  process.env.XFMP_SECRET_KEY = 'c'.repeat(64);
+  process.env.XFMP_AGENT_MODE = 'stub';
+
+  const waitFor = async (fn, timeoutMs) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const v = fn();
+      if (v) return v;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return null;
+  };
+
+  let dbMod, tasks;
+  try {
+    dbMod = await import('../panel/src/db/index.js');
+    tasks = await import('../panel/src/services/tasks.js');
+    const { handlers } = await import('../panel/src/services/handlers.js');
+
+    let hangAborted = false;
+    handlers['test.hang'] = async (ctx) => {
+      ctx.signal.addEventListener('abort', () => { hangAborted = true; }, { once: true });
+      await new Promise(() => {}); // 永不返回，模拟 handler 卡死
+    };
+    handlers['test.fast'] = async () => ({ ok: true });
+    handlers['test.fail'] = async () => { throw new Error('boom'); };
+
+    dbMod.openDatabase();
+    tasks.startWorker();
+
+    // 1. hang 任务超时 → failed，且 ctx.signal 被 abort（可经 agentHooks 传到 exec）
+    const t1 = tasks.createTask({ type: 'test.hang', title: 'hang' });
+    const f1 = await waitFor(() => {
+      const t = tasks.getTask(t1.id);
+      return t && t.status === 'failed' ? t : null;
+    }, 3000);
+    ok('hang 任务超时后标记 failed', !!f1, f1?.status);
+    ok('超时错误信息已记录', /超时/.test(f1?.error || ''), f1?.error);
+    ok('超时触发 ctx.signal abort', hangAborted === true, String(hangAborted));
+
+    // 2. 超时后 running 槽释放：并发=1，后续 fast 任务能跑成功（证明槽未被永久占用）
+    const t2 = tasks.createTask({ type: 'test.fast', title: 'fast' });
+    const s2 = await waitFor(() => {
+      const t = tasks.getTask(t2.id);
+      return t && t.status === 'success' ? t : null;
+    }, 3000);
+    ok('超时释放槽后短任务成功执行', !!s2, s2?.status);
+
+    // 3. 普通失败任务走正常失败路径，不误判为超时
+    const t3 = tasks.createTask({ type: 'test.fail', title: 'fail' });
+    const f3 = await waitFor(() => {
+      const t = tasks.getTask(t3.id);
+      return t && (t.status === 'success' || t.status === 'failed') ? t : null;
+    }, 3000);
+    ok('普通失败任务标记 failed', f3?.status === 'failed', f3?.status);
+    ok('普通失败错误不含超时字样', !/超时/.test(f3?.error || ''), f3?.error);
+  } finally {
+    try { tasks?.stopWorker(); } catch { /* ignore */ }
+    try { dbMod?.getDb?.()?.close(); } catch { /* ignore */ }
+    for (const [k, v] of Object.entries(envPrev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -410,6 +533,589 @@ async function unitSecretStore() {
     if (prev === undefined) delete process.env.XFMP_SECRET_KEY;
     else process.env.XFMP_SECRET_KEY = prev;
   }
+}
+
+/* ---------- 单元：settings 敏感字段加密落盘 ---------- */
+async function unitSettingsEncryption() {
+  section('单元：settings 敏感字段加密落盘');
+  // 用独立子进程跑探针：config 在父进程已被 unitTaskTimeout 冻结，子进程拥有全新
+  // 模块图与 env，避免 ESM 缓存导致 dataDir/dbPath 串扰。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-setenc-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const key = 'e'.repeat(64);
+  const probeSrc = `import { openDatabase } from '${REPO}/panel/src/db/index.js';
+import { getSetting, getSettings, setSetting, isSensitiveSettingKey } from '${REPO}/panel/src/db/seed.js';
+
+const db = openDatabase();
+const raw = (key) => db.get('SELECT value FROM settings WHERE key = ?', [key])?.value;
+const rawSet = (key, value) => db.run(
+  'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+  [key, value, new Date().toISOString()],
+);
+
+const out = {};
+
+setSetting('smtp.password', 'SUPER-SECRET-123');
+setSetting('notify.webhookUrl', 'https://example.com/hook');
+setSetting('alert.token', 'tok-abc-456');
+setSetting('integrations.githubApiKey', 'ghp_zzz');
+setSetting('smtp.username', 'user@example.com');
+
+out.pwdRead = getSetting('smtp.password');
+out.urlRead = getSetting('notify.webhookUrl');
+out.tokenRead = getSetting('alert.token');
+out.ghRead = getSetting('integrations.githubApiKey');
+out.userRead = getSetting('smtp.username');
+
+out.pwdRaw = raw('smtp.password');
+out.urlRaw = raw('notify.webhookUrl');
+out.tokenRaw = raw('alert.token');
+out.ghRaw = raw('integrations.githubApiKey');
+
+out.pwdHasPrefix = String(out.pwdRaw).startsWith('enc:v1:');
+out.urlHasPrefix = String(out.urlRaw).startsWith('enc:v1:');
+
+setSetting('alert.token', '');
+out.tokenClearedRaw = raw('alert.token');
+out.tokenClearedRead = getSetting('alert.token');
+
+const all = getSettings();
+out.allPwd = all['smtp.password'];
+out.allUrl = all['notify.webhookUrl'];
+
+const smtp = getSettings('smtp.');
+out.smtpPwd = smtp['smtp.password'];
+
+rawSet('x.corrupt', 'enc:v1:not-valid-base64!!!');
+let threw = false;
+let corruptRead = null;
+try { corruptRead = getSetting('x.corrupt', 'FALLBACK-X'); } catch { threw = true; }
+out.corruptThrew = threw;
+out.corruptRead = corruptRead;
+
+out.mPwd = isSensitiveSettingKey('smtp.password');
+out.mUrl = isSensitiveSettingKey('notify.webhookUrl');
+out.mSecret = isSensitiveSettingKey('notify.webhookSecret');
+out.mToken = isSensitiveSettingKey('alert.token');
+out.mApiKey = isSensitiveSettingKey('integrations.githubApiKey');
+out.mPanel = isSensitiveSettingKey('panel.name');
+out.mUser = isSensitiveSettingKey('smtp.username');
+
+out.missing = getSetting('does.not.exist', 'fb');
+
+process.stdout.write(JSON.stringify(out));
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'dev',
+    XFMP_DATA_DIR: dir,
+    XFMP_DB: path.join(dir, 't.db'),
+    XFMP_LOG_DIR: path.join(dir, 'logs'),
+    XFMP_SECRET_KEY: key,
+  };
+  let stdout = '';
+  let spawnErr = null;
+  try {
+    stdout = execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    spawnErr = e;
+    stdout = `${e.stdout || ''}\n${e.stderr || ''}`;
+  }
+  if (spawnErr) {
+    ok('settings 加密探针执行成功', false, stdout.slice(-800));
+  } else {
+    let out;
+    try { out = JSON.parse(stdout); } catch { ok('探针输出可解析为 JSON', false, stdout.slice(-300)); }
+    if (out) {
+      ok('敏感 key 读回还原明文', out.pwdRead === 'SUPER-SECRET-123' && out.tokenRead === 'tok-abc-456', JSON.stringify({ p: out.pwdRead, t: out.tokenRead }));
+      ok('原始落盘不含敏感明文', !String(out.pwdRaw).includes('SUPER-SECRET-123') && !String(out.tokenRaw).includes('tok-abc-456'), String(out.pwdRaw));
+      ok('密文带 enc:v1: 前缀', out.pwdHasPrefix && String(out.tokenRaw).startsWith('enc:v1:') && String(out.ghRaw).startsWith('enc:v1:'));
+      ok('非敏感 key 明文原样落盘且无前缀', out.urlRaw === 'https://example.com/hook' && !out.urlHasPrefix, String(out.urlRaw));
+      ok('ApiKey 后缀命中加密', out.ghRead === 'ghp_zzz' && String(out.ghRaw).startsWith('enc:v1:'));
+      ok('smtp.username 不被误判为敏感', out.userRead === 'user@example.com' && out.mUser === false);
+      ok('getSettings() 全量解密', out.allPwd === 'SUPER-SECRET-123' && out.allUrl === 'https://example.com/hook');
+      ok('getSettings(prefix) 前缀查询解密', out.smtpPwd === 'SUPER-SECRET-123');
+      ok('敏感 key 写空值不加密', out.tokenClearedRaw === '' && out.tokenClearedRead === '');
+      ok('密文损坏时返回 fallback 不抛异常', !out.corruptThrew && out.corruptRead === 'FALLBACK-X', String(out.corruptRead));
+      ok('matcher 命中敏感后缀', out.mPwd && out.mSecret && out.mToken && out.mApiKey);
+      ok('matcher 不误命中现有 key', !out.mUrl && !out.mPanel && !out.mUser);
+      ok('不存在的 key 返回 fallback', out.missing === 'fb');
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ---------- 单元：scrub 敏感字段脱敏 ---------- */
+async function unitScrub() {
+  section('单元：scrub 敏感字段脱敏');
+  // scrub.js 无外部依赖，可直接在进程内 import
+  const scrub = await import('../panel/src/lib/scrub.js');
+  const { scrubSecrets, maskSecrets, maskStringSecrets, SECRET_KEYS } = scrub;
+  ok('SECRET_KEYS 包含核心敏感字段', ['password', 'token', 'secret', 'keyPem', 'certPem', 'credentials'].every((k) => SECRET_KEYS.has(k)));
+  const s1 = scrubSecrets({ password: 'x', a: 1, nested: { token: 'y', b: 2 } });
+  ok('scrubSecrets 移除顶层与嵌套敏感字段', !('password' in s1) && !('token' in s1.nested) && s1.a === 1 && s1.nested.b === 2, JSON.stringify(s1));
+  const s2 = scrubSecrets([{ password: 'x' }, { ok: true }]);
+  ok('scrubSecrets 处理数组', Array.isArray(s2) && !('password' in s2[0]) && s2[1].ok === true, JSON.stringify(s2));
+  const m1 = maskSecrets({ password: 'x', a: 1, nested: { token: 'y' } });
+  ok('maskSecrets 保留 key 并掩码值', m1.password === '***' && m1.a === 1 && m1.nested.token === '***', JSON.stringify(m1));
+  ok('maskStringSecrets 遮蔽 password=value', maskStringSecrets('got password=hunter2') === 'got password=***', maskStringSecrets('got password=hunter2'));
+  ok('maskStringSecrets 遮蔽多处 token', maskStringSecrets('a token=abc b token=def') === 'a token=*** b token=***', maskStringSecrets('a token=abc b token=def'));
+  ok('maskStringSecrets 遮蔽带引号值', maskStringSecrets('password="s3cr3t"') === 'password="***"', maskStringSecrets('password="s3cr3t"'));
+  ok('maskStringSecrets 不误伤 secrets 复数', maskStringSecrets('no secrets here') === 'no secrets here');
+  ok('maskStringSecrets 非字符串原样返回', maskStringSecrets(123) === 123);
+}
+
+/* ---------- 单元：logger 输出脱敏 ---------- */
+async function unitLoggerScrub() {
+  section('单元：logger 输出脱敏');
+  // 子进程隔离：logger 写文件到 XFMP_LOG_DIR，结果写 out.json 避免 dev 控制台输出污染 stdout
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-logscrub-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const probeSrc = `import { createLogger } from '${REPO}/panel/src/lib/logger.js';
+import fs from 'node:fs';
+import path from 'node:path';
+const log = createLogger('probe');
+log.info('login attempt password=hunter2 token=abc-def', { user: 'admin', password: 'plain-x', nested: { token: 'plain-y' }, site: { name: 's1' } });
+await new Promise((r) => setTimeout(r, 200));
+const file = path.join(process.env.XFMP_LOG_DIR, 'panel.log');
+const content = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+fs.writeFileSync(path.join('${dir}', 'out.json'), JSON.stringify({ content }));
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'dev',
+    XFMP_DATA_DIR: dir,
+    XFMP_LOG_DIR: path.join(dir, 'logs'),
+  };
+  let spawnErr = null;
+  try {
+    execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    spawnErr = e;
+  }
+  let content = '';
+  try { content = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')).content; } catch { /* ignore */ }
+  if (spawnErr || !content) {
+    ok('logger 脱敏探针执行成功', false, spawnErr ? String(spawnErr.stderr || spawnErr.message).slice(-600) : '无日志输出');
+  } else {
+    ok('日志落盘行不含明文密码', !content.includes('hunter2') && !content.includes('plain-x'), content.slice(-300));
+    ok('日志落盘行不含明文 token', !content.includes('abc-def') && !content.includes('plain-y'), content.slice(-300));
+    ok('日志保留非敏感字段', content.includes('admin') && content.includes('s1'), content.slice(-300));
+    ok('敏感 key 保留但值被掩码', content.includes('password') && content.includes('token') && content.includes('***'), content.slice(-300));
+    ok('消息串 key=value 被遮蔽', content.includes('password=***') && content.includes('token=***'), content.slice(-300));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ---------- 单元：agent 调用重试与断连自愈 ---------- */
+async function unitAgentRetry() {
+  section('单元：agent 调用重试与断连自愈');
+  // 子进程：起一个假 unix socket agent，按连接序号决定掐断或响应，验证重试策略。
+  // 真实 agent 进程的断连自愈时序在沙箱不可达（BLOCKED），此处只验证重试逻辑本身。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-agentretry-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const probeSrc = `import net from 'node:net';
+import fs from 'node:fs';
+import { callAgent } from '${REPO}/panel/src/services/agent.js';
+
+const sockPath = process.env.XFMP_AGENT_SOCKET;
+try { fs.unlinkSync(sockPath); } catch {}
+
+const READ_OPS = new Set(['system.ping', 'system.info']);
+let connCount = 0;
+let failFirstN = 0;
+let failAll = false;
+
+const server = net.createServer(function (socket) {
+  connCount++;
+  const myIdx = connCount;
+  let buf = '';
+  socket.on('data', function (d) {
+    buf += d.toString();
+    const nl = buf.indexOf('\\n');
+    if (nl === -1) return;
+    let req;
+    try { req = JSON.parse(buf.slice(0, nl)); } catch { socket.destroy(); return; }
+    const isRead = READ_OPS.has(req.op);
+    if (failAll || myIdx <= failFirstN || !isRead) { socket.destroy(); return; }
+    socket.write(JSON.stringify({ type: 'ready' }) + '\\n');
+    socket.write(JSON.stringify({ type: 'result', data: { ok: true, op: req.op, conn: myIdx } }) + '\\n');
+  });
+  socket.on('error', function () {});
+});
+
+await new Promise(function (resolve) { server.listen(sockPath, resolve); });
+
+const out = {};
+
+// 1) 幂等读：前 2 次连接被掐断，第 3 次成功 → 应重试并成功，共 3 次连接
+failFirstN = 2; failAll = false;
+const before1 = connCount;
+try {
+  const data = await callAgent('system.info', {}, { timeoutMs: 3000 });
+  out.readRetry = { ok: true, data: data, connDelta: connCount - before1 };
+} catch (e) {
+  out.readRetry = { ok: false, code: e && e.code, connDelta: connCount - before1 };
+}
+
+// 2) 写操作：不重试 → 仅建立 1 次连接即抛 AGENT_UNAVAILABLE
+failFirstN = 0; failAll = false;
+const before2 = connCount;
+try {
+  await callAgent('site.apply', {}, { timeoutMs: 3000 });
+  out.writeNoRetry = { threw: false, connDelta: connCount - before2 };
+} catch (e) {
+  out.writeNoRetry = { threw: true, code: e && e.code, connDelta: connCount - before2 };
+}
+
+// 3) 幂等读持续失败 → 重试耗尽（3 次）后抛 AGENT_UNAVAILABLE
+failFirstN = 0; failAll = true;
+const before3 = connCount;
+try {
+  await callAgent('system.ping', {}, { timeoutMs: 3000 });
+  out.readExhaust = { threw: false, connDelta: connCount - before3 };
+} catch (e) {
+  out.readExhaust = { threw: true, code: e && e.code, connDelta: connCount - before3 };
+}
+
+fs.writeFileSync('${dir}/out.json', JSON.stringify(out));
+server.close();
+process.exit(0);
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'prod',
+    XFMP_DATA_DIR: dir,
+    XFMP_AGENT_MODE: 'unix',
+    XFMP_AGENT_SOCKET: path.join(dir, 'agent.sock'),
+    XFMP_AGENT_SECRET: 'test-secret-value',
+    XFMP_AGENT_RETRY: '2',
+    XFMP_AGENT_RETRY_BASE_MS: '50',
+  };
+  let spawnErr = null;
+  try {
+    execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    spawnErr = e;
+  }
+  let out = null;
+  try { out = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')); } catch { /* ignore */ }
+  if (spawnErr || !out) {
+    ok('agent 重试探针执行成功', false, spawnErr ? String(spawnErr.stderr || spawnErr.message).slice(-700) : '无输出');
+  } else {
+    ok('幂等读瞬时失败后重试成功（3 次连接）', out.readRetry && out.readRetry.ok && out.readRetry.connDelta === 3, JSON.stringify(out.readRetry));
+    ok('写操作不重试（仅 1 次连接，抛 AGENT_UNAVAILABLE）', out.writeNoRetry && out.writeNoRetry.threw && out.writeNoRetry.code === 'AGENT_UNAVAILABLE' && out.writeNoRetry.connDelta === 1, JSON.stringify(out.writeNoRetry));
+    ok('幂等读持续失败时重试耗尽后抛错（3 次连接）', out.readExhaust && out.readExhaust.threw && out.readExhaust.code === 'AGENT_UNAVAILABLE' && out.readExhaust.connDelta === 3, JSON.stringify(out.readExhaust));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ---------- 单元：失败任务手动重试 ---------- */
+async function unitTaskRetry() {
+  section('单元：失败任务手动重试');
+  // 子进程：起任务引擎，注册一个先失败后成功的 handler，验证：
+  //   失败后秘密加密保留 → retry 生成新 queued 任务并复用秘密 → 执行成功；
+  //   无秘密任务 retry secretsReused=false；状态守卫与 404。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-taskretry-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const probeSrc = `import fs from 'node:fs';
+import { openDatabase, getDb } from '${REPO}/panel/src/db/index.js';
+import * as tasks from '${REPO}/panel/src/services/tasks.js';
+import { handlers } from '${REPO}/panel/src/services/handlers.js';
+import { decryptSecret } from '${REPO}/panel/src/lib/secret-store.js';
+
+const out = {};
+const observed = {};
+let shouldFail = true;
+
+handlers['test.fail'] = async function (ctx) {
+  observed[ctx.task.id] = { token: ctx.task.payload.token, note: ctx.task.payload.note };
+  if (shouldFail) throw new Error('intentional-failure');
+  return { ok: true, token: ctx.task.payload.token };
+};
+
+function waitFor(fn, timeoutMs) {
+  const start = Date.now();
+  return new Promise(function (resolve) {
+    (function poll() {
+      const v = fn();
+      if (v) return resolve(v);
+      if (Date.now() - start > timeoutMs) return resolve(null);
+      setTimeout(poll, 15);
+    })();
+  });
+}
+
+openDatabase();
+tasks.startWorker();
+
+const SECRET = 'SECRET-RETRY-' + Date.now().toString(36);
+
+// 1) 带秘密的任务先失败 → 秘密应保留在 task_secrets（失败路径不清除）
+shouldFail = true;
+const t1 = tasks.createTask({ type: 'test.fail', title: 'failing-with-secret', payload: { token: SECRET, note: 'keep-me' } });
+out.t1Id = t1.id;
+const f1 = await waitFor(function () {
+  const t = tasks.getTask(t1.id);
+  return t && t.status === 'failed' ? t : null;
+}, 3000);
+out.t1Failed = !!f1;
+out.t1Error = f1 ? f1.error : null;
+const secRow1 = getDb().get('SELECT data FROM task_secrets WHERE task_id = ?', [t1.id]);
+out.secretRetainedAfterFailure = !!secRow1;
+if (secRow1) {
+  try { out.secretRetainedValue = JSON.parse(decryptSecret(secRow1.data)).token; }
+  catch (e) { out.secretRetainedValue = 'DECRYPT_ERR:' + e.message; }
+}
+out.t1ObservedToken = observed[t1.id] ? observed[t1.id].token : null;
+
+// 2) 重试：生成新的 queued 任务，复用秘密，执行成功
+shouldFail = false;
+const retried = tasks.retryTask(t1.id, { username: 'probe' });
+out.retryNewId = retried.id;
+out.retryIsNewTask = retried.id !== t1.id;
+out.retryInitialStatus = retried.status;
+out.retrySecretsReused = retried.secretsReused;
+out.retryRetriedFrom = retried.retriedFrom;
+const r1 = await waitFor(function () {
+  const t = tasks.getTask(retried.id);
+  return t && (t.status === 'success' || t.status === 'failed') ? t : null;
+}, 3000);
+out.retryFinalStatus = r1 ? r1.status : null;
+out.retryObservedToken = observed[retried.id] ? observed[retried.id].token : null;
+out.retryObservedNote = observed[retried.id] ? observed[retried.id].note : null;
+out.originalSecretCleared = !getDb().get('SELECT data FROM task_secrets WHERE task_id = ?', [t1.id]);
+
+// 3) 无秘密任务失败后重试：secretsReused=false，仍可成功
+shouldFail = true;
+const t3 = tasks.createTask({ type: 'test.fail', title: 'failing-no-secret', payload: { note: 'plain-note' } });
+await waitFor(function () {
+  const t = tasks.getTask(t3.id);
+  return t && t.status === 'failed' ? t : null;
+}, 3000);
+shouldFail = false;
+const retried2 = tasks.retryTask(t3.id, { username: 'probe' });
+out.retryNoSecretSecretsReused = retried2.secretsReused;
+const r2 = await waitFor(function () {
+  const t = tasks.getTask(retried2.id);
+  return t && (t.status === 'success' || t.status === 'failed') ? t : null;
+}, 3000);
+out.retryNoSecretFinalStatus = r2 ? r2.status : null;
+out.retryNoSecretObservedNote = observed[retried2.id] ? observed[retried2.id].note : null;
+
+// 4) 状态守卫：成功的任务不能重试（CONFLICT）；不存在的任务返回 NOT_FOUND
+try { tasks.retryTask(retried.id, { username: 'probe' }); out.rejectSuccess = 'NO_THROW'; }
+catch (e) { out.rejectSuccess = e.code || e.message; }
+try { tasks.retryTask('does-not-exist', { username: 'probe' }); out.rejectMissing = 'NO_THROW'; }
+catch (e) { out.rejectMissing = e.code || e.message; }
+
+fs.writeFileSync('${dir}/out.json', JSON.stringify(out));
+tasks.stopWorker();
+try { getDb().close(); } catch (e) {}
+process.exit(0);
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'prod',
+    XFMP_DATA_DIR: dir,
+    XFMP_DB: path.join(dir, 'test.db'),
+    XFMP_TASK_POLL_MS: '25',
+    XFMP_TASK_CONCURRENCY: '1',
+    XFMP_SECRET_KEY: 'd'.repeat(64),
+    XFMP_AGENT_MODE: 'stub',
+  };
+  let spawnErr = null;
+  try {
+    execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { spawnErr = e; }
+  let out = null;
+  try { out = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')); } catch { /* ignore */ }
+  if (spawnErr || !out) {
+    ok('任务重试探针执行成功', false, spawnErr ? String(spawnErr.stderr || spawnErr.message).slice(-800) : '无输出');
+  } else {
+    ok('带秘密的任务失败后标记 failed', out.t1Failed === true, out.t1Error);
+    ok('失败后秘密仍加密保留在 task_secrets 且可解密',
+      out.secretRetainedAfterFailure === true && out.secretRetainedValue === out.t1ObservedToken
+        && typeof out.t1ObservedToken === 'string' && out.t1ObservedToken.startsWith('SECRET-RETRY-'),
+      JSON.stringify({ retained: out.secretRetainedAfterFailure, val: out.secretRetainedValue, obs: out.t1ObservedToken }));
+    ok('重试生成新任务且初始状态为 queued',
+      out.retryIsNewTask === true && out.retryInitialStatus === 'queued'
+        && out.retryRetriedFrom === out.t1Id && out.retryNewId !== out.t1Id,
+      JSON.stringify({ retryNewId: out.retryNewId, retryInitialStatus: out.retryInitialStatus, retriedFrom: out.retryRetriedFrom, t1Id: out.t1Id }));
+    ok('重试复用秘密并成功执行（handler 观测到同一 token）',
+      out.retryFinalStatus === 'success' && out.retrySecretsReused === true
+        && out.retryObservedToken === out.t1ObservedToken && out.retryObservedNote === 'keep-me',
+      JSON.stringify({ final: out.retryFinalStatus, reused: out.retrySecretsReused, obsToken: out.retryObservedToken, obsNote: out.retryObservedNote }));
+    ok('重试后原任务秘密行已迁移清除', out.originalSecretCleared === true, String(out.originalSecretCleared));
+    ok('无秘密任务重试 secretsReused=false 且可成功',
+      out.retryNoSecretSecretsReused === false && out.retryNoSecretFinalStatus === 'success'
+        && out.retryNoSecretObservedNote === 'plain-note',
+      JSON.stringify({ reused: out.retryNoSecretSecretsReused, final: out.retryNoSecretFinalStatus, note: out.retryNoSecretObservedNote }));
+    ok('成功任务不可重试（CONFLICT）', out.rejectSuccess === 'CONFLICT', String(out.rejectSuccess));
+    ok('不存在任务重试返回 NOT_FOUND', out.rejectMissing === 'NOT_FOUND', String(out.rejectMissing));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ---------- 单元：任务队列积压指标与降级 ---------- */
+async function unitTaskQueueMetrics() {
+  section('单元：任务队列积压指标与降级');
+  // 子进程：concurrency=0 让任务一直排队，造积压断言 taskStats/taskHealth，
+  // 并把降级阈值调到 2 以验证 degraded 标记。
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-queue-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const probeSrc = `import fs from 'node:fs';
+import { openDatabase, getDb } from '${REPO}/panel/src/db/index.js';
+import * as tasks from '${REPO}/panel/src/services/tasks.js';
+import { handlers } from '${REPO}/panel/src/services/handlers.js';
+
+const out = {};
+handlers['test.noop'] = async function () { return { ok: true }; };
+const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+
+openDatabase();
+tasks.startWorker();
+
+out.initial = tasks.taskStats();
+tasks.createTask({ type: 'test.noop', title: 'q1' });
+tasks.createTask({ type: 'test.noop', title: 'q2' });
+await sleep(50);
+out.stats = tasks.taskStats();
+out.health = tasks.taskHealth();
+await sleep(1100);
+out.statsAfterWait = tasks.taskStats();
+out.pure = {
+  zero: tasks.taskQueueDegraded({ queued: 0, oldestQueuedSec: 0 }),
+  age: tasks.taskQueueDegraded({ queued: 0, oldestQueuedSec: 999 }),
+  count: tasks.taskQueueDegraded({ queued: 5, oldestQueuedSec: 0 }),
+};
+
+fs.writeFileSync('${dir}/out.json', JSON.stringify(out));
+tasks.stopWorker();
+try { getDb().close(); } catch (e) {}
+process.exit(0);
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'prod',
+    XFMP_DATA_DIR: dir,
+    XFMP_DB: path.join(dir, 'test.db'),
+    XFMP_TASK_POLL_MS: '25',
+    XFMP_TASK_CONCURRENCY: '0',
+    XFMP_TASK_QUEUE_DEGRADED_QUEUED: '2',
+    XFMP_TASK_QUEUE_DEGRADED_AGE_SEC: '300',
+    XFMP_SECRET_KEY: 'e'.repeat(64),
+    XFMP_AGENT_MODE: 'stub',
+  };
+  let spawnErr = null;
+  try {
+    execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { spawnErr = e; }
+  let out = null;
+  try { out = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')); } catch { /* ignore */ }
+  if (spawnErr || !out) {
+    ok('队列指标探针执行成功', false, spawnErr ? String(spawnErr.stderr || spawnErr.message).slice(-800) : '无输出');
+  } else {
+    ok('无任务时 taskStats 全零且 oldestQueuedSec=0',
+      out.initial.queued === 0 && out.initial.running === 0 && out.initial.oldestQueuedSec === 0,
+      JSON.stringify(out.initial));
+    ok('造 2 个排队任务后 queued=2、running=0',
+      out.stats.queued === 2 && out.stats.running === 0, JSON.stringify(out.stats));
+    ok('taskStats 暴露数值型 oldestQueuedSec',
+      typeof out.stats.oldestQueuedSec === 'number' && out.stats.oldestQueuedSec >= 0,
+      String(out.stats.oldestQueuedSec));
+    ok('达阈值时 taskHealth.degraded=true 且带 reason',
+      out.health.degraded === true && typeof out.health.degradedReason === 'string'
+        && out.health.degradedReason.length > 0 && out.health.queued === 2,
+      JSON.stringify(out.health));
+    ok('等待 1.1s 后 oldestQueuedSec 增长到 >=1',
+      out.statsAfterWait.oldestQueuedSec >= 1, String(out.statsAfterWait.oldestQueuedSec));
+    ok('taskQueueDegraded 纯函数：零负载为 false', out.pure.zero === false, String(out.pure.zero));
+    ok('taskQueueDegraded 纯函数：年龄超阈值为 true', out.pure.age === true, String(out.pure.age));
+    ok('taskQueueDegraded 纯函数：数量超阈值为 true', out.pure.count === true, String(out.pure.count));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* ---------- 单元：前端 esc() 转义原语 ---------- */
+function unitEsc() {
+  section('单元：前端 esc() 转义原语');
+  ok('esc(undefined) 为空串', esc(undefined) === '', JSON.stringify(esc(undefined)));
+  ok('esc(null) 为空串', esc(null) === '', JSON.stringify(esc(null)));
+  ok('esc 数字原样返回字符串', typeof esc(123) === 'string' && esc(123) === '123', esc(123));
+  ok('esc 转义 & 为 &amp;', esc('&') === '&amp;', esc('&'));
+  ok('esc 转义 " 为 &quot;', esc('"') === '&quot;', esc('"'));
+  ok("esc 转义 ' 为 &#39;", esc("'") === '&#39;', esc("'"));
+  const payload = '<img src=x onerror=alert(1)>';
+  const out = esc(payload);
+  ok('esc 标签载荷不含原始 < 或 >', !out.includes('<') && !out.includes('>'), out);
+  ok('esc 混合载荷：& < > " \' 全部实体化',
+    out === '&lt;img src=x onerror=alert(1)&gt;', out);
+}
+
+/* ---------- 单元：审计日志保留期清理（settings 覆盖） ---------- */
+async function unitAuditCleanup() {
+  section('单元：审计日志保留期清理（settings 覆盖）');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xfm-audit-'));
+  const probe = path.join(dir, 'probe.mjs');
+  const probeSrc = `
+import { getDb } from '${REPO}/panel/src/db/index.js';
+import { cleanupAuditLogs } from '${REPO}/panel/src/services/audit.js';
+import fs from 'node:fs';
+
+const out = {};
+const db = getDb().db;
+const oldAt = new Date(Date.now() - 10 * 86400 * 1000).toISOString();
+const nowAt = new Date().toISOString();
+const ins = db.prepare('INSERT INTO audit_logs (at, action, actor_name, result) VALUES (?, ?, ?, ?)');
+ins.run(oldAt, 'test.old', 'probe', 'success');
+ins.run(nowAt, 'test.recent', 'probe', 'success');
+
+out.countBefore = db.prepare('SELECT COUNT(*) AS c FROM audit_logs').get().c;
+// 默认保留 180 天：10 天前的记录应保留
+cleanupAuditLogs();
+out.countAfterDefault = db.prepare('SELECT COUNT(*) AS c FROM audit_logs').get().c;
+out.oldKeptByDefault = Boolean(db.prepare('SELECT 1 AS x FROM audit_logs WHERE action = ?').get('test.old'));
+
+// settings 覆盖为 1 天：10 天前的应被清理，最近的保留
+db.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run('ops.auditRetentionDays', '1', nowAt);
+cleanupAuditLogs();
+out.oldDeletedAfterSetting = !db.prepare('SELECT 1 AS x FROM audit_logs WHERE action = ?').get('test.old');
+out.recentKeptAfterSetting = Boolean(db.prepare('SELECT 1 AS x FROM audit_logs WHERE action = ?').get('test.recent'));
+
+fs.writeFileSync(process.env.OUT, JSON.stringify(out));
+process.exit(0);
+`;
+  fs.writeFileSync(probe, probeSrc);
+  const env = {
+    ...process.env,
+    XFMP_ENV: 'prod',
+    XFMP_DATA_DIR: dir,
+    XFMP_DB: path.join(dir, 'test.db'),
+    XFMP_SECRET_KEY: 'd'.repeat(64),
+    XFMP_AGENT_MODE: 'stub',
+    OUT: path.join(dir, 'out.json'),
+  };
+  let spawnErr = null;
+  try {
+    execFileSync('node', [probe], { cwd: REPO, env, encoding: 'utf8', timeout: 25000, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { spawnErr = e; }
+  let out = null;
+  try { out = JSON.parse(fs.readFileSync(path.join(dir, 'out.json'), 'utf8')); } catch { /* ignore */ }
+  if (spawnErr || !out) {
+    ok('审计清理探针执行成功', false, spawnErr ? String(spawnErr.stderr || spawnErr.message).slice(-800) : '无输出');
+  } else {
+    ok('探针预置 2 条审计记录', out.countBefore === 2, String(out.countBefore));
+    ok('默认保留 180 天：10 天前记录被保留', out.oldKeptByDefault === true, JSON.stringify(out));
+    ok('覆盖保留期为 1 天后：旧记录被清理', out.oldDeletedAfterSetting === true, JSON.stringify(out));
+    ok('覆盖保留期为 1 天后：最近记录仍保留', out.recentKeptAfterSetting === true, JSON.stringify(out));
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 /* ---------- 集成：任务秘密跨面板重启恢复 ---------- */
@@ -500,12 +1206,118 @@ async function integrationRestart() {
   }
 }
 
+/* ---------- 集成：会话并发上限与绝对存活期 ---------- */
+async function integrationSessionLimits() {
+  section('集成：会话并发上限与绝对存活期');
+  const ADMIN = 'Regress2026!';
+  const panel = await startPanel();
+  try {
+    const api = makeApi(panel.base);
+    // 先 DB 直插把并发上限设为 2，避免登录循环依赖
+    const db = new DatabaseSync(panel.dbPath);
+    db.exec('PRAGMA busy_timeout=5000');
+    db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('security.maxSessionsPerUser', '2', ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    ).run(new Date().toISOString());
+
+    // 同一 admin 连续登录 3 次，保存各次 cookie
+    const cookies = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await api.login('admin', ADMIN);
+      ok(`第 ${i + 1} 次登录成功`, r.status === 200, r.status);
+      cookies.push(api.cookie());
+    }
+
+    // 并发上限=2：最旧会话（第 1 次）应被撤销
+    api.useCookie(cookies[0]);
+    const me1 = await api('/api/v1/auth/me');
+    ok('并发上限=2 时最旧会话被踢（401）', me1.status === 401, me1.status);
+
+    // 最新会话（第 3 次）仍有效
+    api.useCookie(cookies[2]);
+    const me3 = await api('/api/v1/auth/me');
+    ok('最新会话仍有效（200）', me3.status === 200, me3.status);
+
+    // 绝对存活期：把第 3 次会话 created_at 改到 8 天前（> 默认 7 天上限），expires 保持未来
+    const token3 = cookies[2].split('=')[1];
+    const oldCreated = new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString();
+    db.prepare('UPDATE sessions SET created_at = ? WHERE id = ?').run(oldCreated, sha256(token3));
+    const me3old = await api('/api/v1/auth/me');
+    ok('超过绝对存活期后即使活跃也失效（401）', me3old.status === 401, me3old.status);
+
+    // 对照：第 2 次会话未动，仍有效
+    api.useCookie(cookies[1]);
+    const me2 = await api('/api/v1/auth/me');
+    ok('对照会话仍有效（200）', me2.status === 200, me2.status);
+
+    db.close();
+  } finally {
+    await stopPanel(panel);
+  }
+}
+
+/* ---------- 集成：改密与禁用撤销会话（行为固化） ---------- */
+async function integrationSessionRevoke() {
+  section('集成：改密与禁用撤销会话');
+  const ADMIN = 'Regress2026!';
+  const panel = await startPanel();
+  try {
+    // 设备 A、B 各登录 admin
+    const apiA = makeApi(panel.base);
+    const lA = await apiA.login('admin', ADMIN);
+    ok('设备 A 登录成功', lA.status === 200, lA.status);
+    apiA.csrf(lA.json?.data?.csrfToken);
+    const apiB = makeApi(panel.base);
+    await apiB.login('admin', ADMIN);
+
+    // A 改密：应踢掉 B，保留 A 当前会话
+    const chg = await apiA('/api/v1/auth/password', {
+      method: 'POST', body: { oldPassword: ADMIN, newPassword: 'NewPass2026!' },
+    });
+    ok('改密成功', chg.status === 200, chg.status);
+    const meB = await apiB('/api/v1/auth/me');
+    ok('改密后其它设备会话失效（401）', meB.status === 401, meB.status);
+    const meA = await apiA('/api/v1/auth/me');
+    ok('改密后当前会话保留（200）', meA.status === 200, meA.status);
+
+    // admin 创建普通用户 userx，userx 登录
+    const cu = await apiA('/api/v1/users', {
+      method: 'POST', body: { username: 'userx', password: 'UserPass2026!', role: 'operator' },
+    });
+    ok('创建普通用户成功', cu.status === 201, cu.status);
+    const userId = cu.json?.data?.id;
+    const apiX = makeApi(panel.base);
+    const lX = await apiX.login('userx', 'UserPass2026!');
+    ok('userx 登录成功', lX.status === 200, lX.status);
+
+    // admin 禁用 userx → 踢其所有会话
+    const dis = await apiA(`/api/v1/users/${userId}`, { method: 'PATCH', body: { status: 'disabled' } });
+    ok('禁用用户成功', dis.status === 200, dis.status);
+    const meX = await apiX('/api/v1/auth/me');
+    ok('禁用后用户会话失效（401）', meX.status === 401, meX.status);
+  } finally {
+    await stopPanel(panel);
+  }
+}
+
 async function main() {
   unitFsSafe();
   await unitExec();
+  await unitTaskTimeout();
   await unitSecretStore();
+  await unitSettingsEncryption();
+  await unitScrub();
+  await unitLoggerScrub();
+  await unitAgentRetry();
+  await unitTaskRetry();
+  await unitTaskQueueMetrics();
+  unitEsc();
+  await unitAuditCleanup();
   await integration();
   await integrationRestart();
+  await integrationSessionLimits();
+  await integrationSessionRevoke();
   console.log(`\n回归结果：${passed} 通过 / ${failed} 失败\n`);
   process.exit(failed === 0 ? 0 : 1);
 }
