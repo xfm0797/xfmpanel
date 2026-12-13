@@ -16,6 +16,7 @@ import { errors } from '../lib/errors.js';
 import { handlers } from './handlers.js';
 import { config } from '../config.js';
 import { getSetting } from '../db/seed.js';
+import { encryptSecret, decryptSecret } from '../lib/secret-store.js';
 
 const log = createLogger('tasks');
 
@@ -69,13 +70,46 @@ function restoreSecrets(task) {
 
 function clearTaskSecrets(id) {
   taskSecrets.delete(id);
+  getDb().run('DELETE FROM task_secrets WHERE task_id = ?', [id]);
 }
 
-/** 清理已不在 DB 中的任务的内存秘密（防泄漏） */
-function sweepTaskSecrets() {
-  for (const id of taskSecrets.keys()) {
-    if (!getDb().get('SELECT id FROM tasks WHERE id = ?', [id])) taskSecrets.delete(id);
+/** 把秘密加密落盘，供面板重启后恢复排队任务 */
+function persistTaskSecrets(id, secrets) {
+  if (!secrets || !Object.keys(secrets).length) return;
+  getDb().run(
+    'INSERT OR REPLACE INTO task_secrets (task_id, data, created_at) VALUES (?, ?, ?)',
+    [id, encryptSecret(JSON.stringify(secrets)), nowIso()],
+  );
+}
+
+/** 启动时从加密存储恢复仍处于 queued 的任务秘密；无法解密或任务已消失的行直接丢弃 */
+function loadTaskSecrets() {
+  const db = getDb();
+  const rows = db.all('SELECT task_id, data FROM task_secrets');
+  for (const row of rows) {
+    const task = db.get('SELECT id, status FROM tasks WHERE id = ?', [row.task_id]);
+    if (!task || task.status !== 'queued') {
+      db.run('DELETE FROM task_secrets WHERE task_id = ?', [row.task_id]);
+      continue;
+    }
+    try {
+      const secrets = JSON.parse(decryptSecret(row.data));
+      if (secrets && typeof secrets === 'object') taskSecrets.set(row.task_id, secrets);
+      else db.run('DELETE FROM task_secrets WHERE task_id = ?', [row.task_id]);
+    } catch (err) {
+      log.warn(`任务 ${row.task_id} 的加密秘密无法解密，已丢弃：${err.message}`);
+      db.run('DELETE FROM task_secrets WHERE task_id = ?', [row.task_id]);
+    }
   }
+}
+
+/** 清理已不在 DB 中的任务的内存秘密与加密落盘记录（防泄漏） */
+function sweepTaskSecrets() {
+  const db = getDb();
+  for (const id of taskSecrets.keys()) {
+    if (!db.get('SELECT id FROM tasks WHERE id = ?', [id])) taskSecrets.delete(id);
+  }
+  db.run('DELETE FROM task_secrets WHERE task_id NOT IN (SELECT id FROM tasks)');
 }
 
 export function onTaskEvent(taskId, fn) {
@@ -204,7 +238,10 @@ export function createTask({
   const now = nowIso();
   // 敏感字段（证书私钥、服务密码等）不入 SQLite，仅在内存中随任务传递
   const { clean, secrets } = extractSecrets(payload);
-  if (Object.keys(secrets).length) taskSecrets.set(id, secrets);
+  if (Object.keys(secrets).length) {
+    taskSecrets.set(id, secrets);
+    persistTaskSecrets(id, secrets);
+  }
   getDb().run(
     `INSERT INTO tasks (id, type, target_type, target_id, title, status, priority, payload, created_by, created_at)
      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
@@ -402,6 +439,9 @@ export function startWorker() {
   if (Number(staleSites.changes) > 0) {
     log.warn(`有 ${staleSites.changes} 个站点因面板重启被标记为异常`);
   }
+
+  // 恢复加密落盘的任务秘密：排队中的 cert.upload 等任务重启后仍可执行
+  loadTaskSecrets();
 
   timer = setInterval(() => {
     try { tick(); } catch (err) { log.error('任务调度异常', { message: err.message }); }

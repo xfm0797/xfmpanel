@@ -2,13 +2,44 @@
  * 备份保留策略：按 ops.backupRetentionDays 清理 agent 磁盘文件与 backups 记录。
  */
 
-import { getDb } from '../db/index.js';
+import { getDb, parseJson, paging } from '../db/index.js';
 import { getSetting } from '../db/seed.js';
 import { config } from '../config.js';
 import { createLogger } from '../lib/logger.js';
 import { callAgent } from './agent.js';
 
 const log = createLogger('backups');
+
+/**
+ * 备份列表：站点删除后 site_id 被置空，但 slug/name/domains 快照仍保留，
+ * 因此备份记录不会随站点消失而变成孤儿数据。
+ */
+export function listBackups(query = {}) {
+  const db = getDb();
+  const { page, size, offset } = paging(query, { defaultSize: 20 });
+  const where = [];
+  const params = [];
+  if (query.siteId) { where.push('site_id = ?'); params.push(Number(query.siteId)); }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const total = Number(db.get(`SELECT COUNT(*) c FROM backups ${clause}`, params).c);
+  const rows = db.all(
+    `SELECT id, site_id, site_slug, site_name, site_domains, path, size_bytes, status, created_at
+     FROM backups ${clause} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    [...params, size, offset],
+  );
+  const items = rows.map((r) => ({
+    id: r.id,
+    siteId: r.site_id,
+    siteSlug: r.site_slug,
+    siteName: r.site_name,
+    siteDomains: parseJson(r.site_domains, []),
+    path: r.path,
+    sizeBytes: r.size_bytes,
+    status: r.status,
+    createdAt: r.created_at,
+  }));
+  return { items, total, page, size };
+}
 
 export async function cleanupOldBackups() {
   const configured = Number(getSetting('ops.backupRetentionDays', config.backupRetentionDays));

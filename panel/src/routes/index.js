@@ -12,6 +12,7 @@ import { registerSystemRoutes } from './system.js';
 import { registerUserRoutes } from './users.js';
 import { registerSettingsRoutes } from './settings.js';
 import { registerAlertRoutes } from './alerts.js';
+import { registerBackupRoutes } from './backups.js';
 
 export function registerRoutes(app) {
   registerAuthRoutes(app);
@@ -24,5 +25,6 @@ export function registerRoutes(app) {
   registerAlertRoutes(app);
   registerUserRoutes(app);
   registerSettingsRoutes(app);
+  registerBackupRoutes(app);
   return app;
 }

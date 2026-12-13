@@ -129,23 +129,25 @@ function freePort() {
   });
 }
 
-async function startPanel() {
+async function startPanel({ tmp, dbPath, concurrency, secretKey } = {}) {
   const port = await freePort();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'reg-panel-'));
-  const dbPath = path.join(tmp, 'panel.db');
-  const logFile = path.join(tmp, 'server.log');
+  const workTmp = tmp || fs.mkdtempSync(path.join(os.tmpdir(), 'reg-panel-'));
+  const workDb = dbPath || path.join(workTmp, 'panel.db');
+  const logFile = path.join(workTmp, `server-${port}.log`);
   const env = {
     ...process.env,
     XFMP_ENV: 'dev',
-    XFMP_DATA_DIR: tmp,
-    XFMP_DB: dbPath,
-    XFMP_LOG_DIR: path.join(tmp, 'logs'),
+    XFMP_DATA_DIR: workTmp,
+    XFMP_DB: workDb,
+    XFMP_LOG_DIR: path.join(workTmp, 'logs'),
     XFMP_PORT: String(port),
     XFMP_BIND: '127.0.0.1',
     XFMP_AGENT_MODE: 'stub',
     XFMP_ADMIN_PASSWORD: 'Regress2026!',
     XFMP_TASK_POLL_MS: '100',
   };
+  if (concurrency !== undefined) env.XFMP_TASK_CONCURRENCY = String(concurrency);
+  if (secretKey) env.XFMP_SECRET_KEY = secretKey;
   const child = spawn('node', ['panel/src/server.js'], {
     env, cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
   });
@@ -158,13 +160,27 @@ async function startPanel() {
     if (!child.killed && child.exitCode !== null) break;
     try {
       const r = await fetch(`${base}/api/v1/system/health`);
-      if (r.status === 200) return { base, tmp, dbPath, child, logFile };
+      if (r.status === 200) return { base, tmp: workTmp, dbPath: workDb, child, logFile, port };
     } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 200));
   }
   const tail = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-2000) : '';
   try { process.kill(-child.pid, 'SIGKILL'); } catch {}
   throw new Error(`面板启动失败\n${tail}`);
+}
+
+/** 优雅停止面板（SIGTERM → 等待退出 → 兜底 SIGKILL），确保 WAL 关闭后可安全重启 */
+function stopPanel(panel) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (done) return; done = true; resolve(); };
+    panel.child.on('exit', finish);
+    try { process.kill(-panel.child.pid, 'SIGTERM'); } catch { finish(); return; }
+    setTimeout(() => {
+      try { process.kill(-panel.child.pid, 'SIGKILL'); } catch {}
+      finish();
+    }, 5000);
+  });
 }
 
 async function waitTask(api, taskId, timeoutMs = 30000) {
@@ -357,6 +373,16 @@ async function integration() {
       ok('备份文件路径已记录', Boolean(b.path));
     }
 
+    // 备份列表 API 应能查到这条删站后保留的备份（含 slug 快照，不再是孤儿数据）
+    const blist = await api('/api/v1/backups');
+    ok('备份列表 API 返回数组', Array.isArray(blist.json?.data?.items), blist.text);
+    const found = blist.json?.data?.items?.find((x) => x.siteSlug === slug);
+    ok('备份列表包含删站后保留的快照', Boolean(found), JSON.stringify(blist.json?.data?.items));
+    if (found) {
+      ok('列表项 siteId 已置空但 slug 快照保留', found.siteId === null && found.siteSlug === slug);
+      ok('列表项暴露文件路径', Boolean(found.path));
+    }
+
     fs.rmSync(tmp, { recursive: true, force: true });
   } finally {
     try { dbConn?.close(); } catch {}
@@ -364,10 +390,122 @@ async function integration() {
   }
 }
 
+/* ---------- 单元：secret-store 加解密 ---------- */
+async function unitSecretStore() {
+  section('单元：secret-store 加解密');
+  // 用环境变量固定主密钥，避免在仓库 data/ 下落盘 master.key
+  const prev = process.env.XFMP_SECRET_KEY;
+  process.env.XFMP_SECRET_KEY = 'a'.repeat(64);
+  try {
+    const { encryptSecret, decryptSecret } = await import('../panel/src/lib/secret-store.js');
+    const plain = JSON.stringify({ keyPem: 'CANARY-ROUNDTRIP', password: 'pw' });
+    const enc = encryptSecret(plain);
+    ok('加密结果非空且不含明文', Boolean(enc) && enc !== plain && !enc.includes('CANARY-ROUNDTRIP'));
+    ok('解密还原明文', decryptSecret(enc) === plain);
+    const tampered = enc.slice(0, -4) + 'AAAA';
+    let threw = false;
+    try { decryptSecret(tampered); } catch { threw = true; }
+    ok('篡改密文抛出异常', threw);
+  } finally {
+    if (prev === undefined) delete process.env.XFMP_SECRET_KEY;
+    else process.env.XFMP_SECRET_KEY = prev;
+  }
+}
+
+/* ---------- 集成：任务秘密跨面板重启恢复 ---------- */
+async function integrationRestart() {
+  section('集成：任务秘密重启恢复');
+  const SECRET = 'b'.repeat(64); // 固定主密钥，三阶段共用，确保可解密
+  const ADMIN = 'Regress2026!';
+  let panel = null;
+  let tmpDir = null;
+  try {
+    // 阶段 A：正常启动，装好运行环境并建站点
+    panel = await startPanel({ concurrency: 2, secretKey: SECRET });
+    tmpDir = panel.tmp;
+    let db = new DatabaseSync(panel.dbPath);
+    db.exec('PRAGMA busy_timeout=5000');
+    const api = makeApi(panel.base);
+    const login = await api.login('admin', ADMIN);
+    ok('重启恢复-A 管理员登录', login.status === 200, login.text);
+    api.csrf(login.json?.data?.csrfToken);
+
+    const instN = await api('/api/v1/runtimes/install', { method: 'POST', body: { kind: 'nginx', version: '1.26' } });
+    if (instN.status === 202) await waitTask(api, instN.json.data.task.id);
+    const instP = await api('/api/v1/runtimes/install', { method: 'POST', body: { kind: 'php', version: '8.3' } });
+    if (instP.status === 202) await waitTask(api, instP.json.data.task.id);
+
+    const slug = `rr-${Date.now().toString(36).slice(-6)}`;
+    const domain = `${slug}.example.com`;
+    const create = await api('/api/v1/sites', {
+      method: 'POST',
+      body: { name: '重启恢复站点', slug, domains: [domain], appType: 'php', phpVersion: '8.3', sslMode: 'none' },
+    });
+    ok('重启恢复-A 创建站点', create.status === 201, create.text);
+    const siteId = create.json?.data?.site?.id;
+    await waitTask(api, create.json.data.task.id);
+    db.close();
+    await stopPanel(panel);
+    panel = null;
+
+    // 阶段 B：以并发 0 重启，上传证书任务保持 queued，秘密加密落盘且无明文
+    panel = await startPanel({ tmp: tmpDir, dbPath: path.join(tmpDir, 'panel.db'), concurrency: 0, secretKey: SECRET });
+    db = new DatabaseSync(panel.dbPath);
+    db.exec('PRAGMA busy_timeout=5000');
+    const api2 = makeApi(panel.base);
+    const l2 = await api2.login('admin', ADMIN);
+    api2.csrf(l2.json?.data?.csrfToken);
+
+    const CANARY = 'CANARY-RESTART-9c4f';
+    const keyPem = `-----BEGIN PRIVATE KEY-----\n${CANARY}\n-----END PRIVATE KEY-----`;
+    const certPem = `-----BEGIN CERTIFICATE-----\n${'C'.repeat(120)}\n-----END CERTIFICATE-----`;
+    const upload = await api2('/api/v1/certificates/upload', {
+      method: 'POST', body: { siteId, domain, certPem, keyPem },
+    });
+    ok('重启恢复-B 上传任务已创建', upload.status === 202, upload.text);
+    const taskId = upload.json?.data?.task?.id;
+    await new Promise((r) => setTimeout(r, 800)); // 并发 0 下任务不应被执行
+    const queued = (await api2(`/api/v1/tasks/${taskId}`)).json?.data;
+    ok('重启恢复-B 任务保持排队（未执行）', queued?.status === 'queued', `实际 ${queued?.status}`);
+
+    const row = db.prepare('SELECT payload FROM tasks WHERE id = ?').get(taskId);
+    ok('重启恢复-B tasks.payload 不含明文私钥', !String(row?.payload || '').includes(CANARY));
+    const sec = db.prepare('SELECT data FROM task_secrets WHERE task_id = ?').get(taskId);
+    ok('重启恢复-B 秘密已加密落盘', Boolean(sec), 'task_secrets 无记录');
+    if (sec) ok('重启恢复-B 密文不含明文私钥', !String(sec.data).includes(CANARY));
+    db.close();
+    await stopPanel(panel);
+    panel = null;
+
+    // 阶段 C：恢复并发 2 重启，排队任务凭恢复的秘密执行成功并实际写出私钥
+    panel = await startPanel({ tmp: tmpDir, dbPath: path.join(tmpDir, 'panel.db'), concurrency: 2, secretKey: SECRET });
+    const api3 = makeApi(panel.base);
+    const l3 = await api3.login('admin', ADMIN);
+    api3.csrf(l3.json?.data?.csrfToken);
+    const done = await waitTask(api3, taskId, 30000);
+    ok('重启恢复-C 任务凭恢复秘密执行成功', done?.status === 'success', done?.error);
+
+    const keyFile = path.join(tmpDir, 'certs', slug, `${domain}.key`);
+    const keyContent = fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8') : '';
+    ok('重启恢复-C 恢复的私钥被实际使用', keyContent.includes(CANARY), keyContent.slice(0, 60));
+
+    db = new DatabaseSync(panel.dbPath);
+    db.exec('PRAGMA busy_timeout=5000');
+    const remain = db.prepare('SELECT COUNT(*) c FROM task_secrets WHERE task_id = ?').get(taskId).c;
+    ok('重启恢复-C 执行后秘密记录已清除', remain === 0, `剩余 ${remain}`);
+    db.close();
+  } finally {
+    if (panel) { try { await stopPanel(panel); } catch { /* ignore */ } }
+    if (tmpDir) { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  }
+}
+
 async function main() {
   unitFsSafe();
   await unitExec();
+  await unitSecretStore();
   await integration();
+  await integrationRestart();
   console.log(`\n回归结果：${passed} 通过 / ${failed} 失败\n`);
   process.exit(failed === 0 ? 0 : 1);
 }
