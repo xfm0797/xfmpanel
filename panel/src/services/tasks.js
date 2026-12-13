@@ -22,6 +22,70 @@ const log = createLogger('tasks');
 const listeners = new Map(); // taskId -> Set<fn>
 const seqs = new Map(); // taskId -> last seq
 const running = new Set();
+const taskPayloadSecrets = new Map();
+
+const PUBLIC_PAYLOAD_FIELDS = {
+  'runtime.install': ['kind', 'version'],
+  'runtime.remove': ['runtimeId', 'kind', 'version', 'serviceName'],
+  'site.create': ['siteId', 'sslMode'],
+  'site.apply': ['siteId'],
+  'site.remove': ['siteId', 'keepFiles', 'backup', 'slug'],
+  'site.action': ['siteId', 'action'],
+  'cert.issue': ['certId', 'siteId', 'domains', 'force'],
+  'cert.renew': ['certId', 'siteId', 'domains', 'auto'],
+  'cert.revoke': ['certId', 'siteId', 'domain'],
+  'cert.upload': ['certId', 'siteId', 'slug', 'domain'],
+};
+
+const PUBLIC_RESULT_FIELDS = {
+  'runtime.install': ['kind', 'version', 'serviceName', 'installPath', 'configPath', 'resolvedVersion'],
+  'runtime.remove': ['removed'],
+  'site.create': ['vhostPath', 'poolPath'],
+  'site.apply': ['vhostPath', 'poolPath', 'vhostLength', 'poolLength'],
+  'site.remove': ['removed', 'keepFiles'],
+  'site.action': ['action'],
+  'cert.issue': ['certId', 'notAfter'],
+  'cert.renew': ['certId', 'notAfter', 'daysLeft'],
+  'cert.revoke': ['revoked'],
+  'cert.upload': ['certId', 'notAfter'],
+};
+
+function withoutSecrets(value) {
+  if (Array.isArray(value)) return value.map(withoutSecrets);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (/^(certPem|keyPem|chainPem|privateKey|password|passphrase|credentials|secret)$/i.test(key)) continue;
+    out[key] = withoutSecrets(item);
+  }
+  return out;
+}
+
+function pickFields(value, fields) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value ?? null;
+  return Object.fromEntries(fields.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]));
+}
+
+function toPublicTask(task) {
+  return {
+    id: task.id,
+    type: task.type,
+    typeLabel: task.typeLabel,
+    targetType: task.targetType,
+    targetId: task.targetId,
+    title: task.title,
+    status: task.status,
+    priority: task.priority,
+    progress: task.progress,
+    payload: pickFields(task.payload, PUBLIC_PAYLOAD_FIELDS[task.type] || []),
+    result: pickFields(task.result, PUBLIC_RESULT_FIELDS[task.type] || []),
+    error: task.error,
+    createdBy: task.createdBy,
+    startedAt: task.startedAt,
+    finishedAt: task.finishedAt,
+    createdAt: task.createdAt,
+  };
+}
 
 export function onTaskEvent(taskId, fn) {
   if (!listeners.has(taskId)) listeners.set(taskId, new Set());
@@ -58,9 +122,14 @@ function pushEvent(task, level, message) {
   return event;
 }
 
-export function getTask(id) {
+function getTaskInternal(id) {
   const row = getDb().get('SELECT * FROM tasks WHERE id = ?', [id]);
   return row ? mapTask(row) : null;
+}
+
+export function getTask(id) {
+  const task = getTaskInternal(id);
+  return task ? toPublicTask(task) : null;
 }
 
 function mapTask(row) {
@@ -100,7 +169,7 @@ export function listTasks(query = {}) {
   const total = Number(db.get(`SELECT COUNT(*) c FROM tasks ${clause}`, params).c);
   const items = db
     .all(`SELECT * FROM tasks ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`, [...params, size, offset])
-    .map(mapTask);
+    .map((row) => toPublicTask(mapTask(row)));
   return { items, total, page, size };
 }
 
@@ -150,8 +219,11 @@ export function createTask({
     `INSERT INTO tasks (id, type, target_type, target_id, title, status, priority, payload, created_by, created_at)
      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
     [id, type, targetType, targetId != null ? String(targetId) : null, title,
-      priority, JSON.stringify(payload), createdBy, now],
+      priority, JSON.stringify(withoutSecrets(payload)), createdBy, now],
   );
+  if (type === 'cert.upload') {
+    taskPayloadSecrets.set(id, { certPem: payload.certPem, keyPem: payload.keyPem, chainPem: payload.chainPem });
+  }
   return getTask(id);
 }
 
@@ -179,6 +251,7 @@ export function cancelTask(id, actor) {
     rollbackCanceledTask(task);
   });
   pushEvent(task, 'warn', `任务被 ${actor?.username || 'system'} 取消`);
+  taskPayloadSecrets.delete(id);
   notifyFinished(id);
   return getTask(id);
 }
@@ -245,6 +318,8 @@ function notifyFinished(taskId) {
 }
 
 async function executeTask(task) {
+  const secrets = taskPayloadSecrets.get(task.id);
+  if (secrets) task = { ...task, payload: { ...task.payload, ...secrets } };
   const ctx = {
     task,
     log: (level, msg) => pushEvent(task, level, msg),
@@ -261,7 +336,7 @@ async function executeTask(task) {
     const result = await handlers[task.type](ctx);
     getDb().run(
       'UPDATE tasks SET status = ?, progress = 100, result = ?, finished_at = ? WHERE id = ?',
-      ['success', JSON.stringify(result ?? null), nowIso(), task.id],
+      ['success', JSON.stringify(withoutSecrets(result ?? null)), nowIso(), task.id],
     );
     pushEvent(task, 'success', '任务完成');
   } catch (err) {
@@ -273,6 +348,7 @@ async function executeTask(task) {
     log.error(`任务 ${task.id} (${task.type}) 失败`, { message: err.message, stack: err.stack });
   } finally {
     running.delete(task.id);
+    taskPayloadSecrets.delete(task.id);
     notifyFinished(task.id);
   }
 }
@@ -294,7 +370,7 @@ function tick() {
     );
     if (Number(claimed.changes) !== 1) continue;
     running.add(row.id);
-    const task = getTask(row.id);
+    const task = getTaskInternal(row.id);
     executeTask(task).catch((err) => log.error('任务执行器异常', { message: err.message }));
   }
 }

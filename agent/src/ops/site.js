@@ -420,6 +420,7 @@ export const siteOps = {
       assertWithin(PATHS.SITE_LOG_ROOT, dir);
       const name = type === 'error' ? 'error.log' : type === 'php' ? 'php-error.log' : 'access.log';
       const file = path.join(dir, name);
+      assertRealWithin(PATHS.SITE_LOG_ROOT, file);
       if (!fs.existsSync(file)) return { lines: [], file, missing: true };
       return { lines: readTail(file, lines), file };
     },

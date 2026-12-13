@@ -24,9 +24,29 @@ export function assertWithin(base, target) {
   return targetAbs;
 }
 
+/** 拒绝路径中已有的任何符号链接组件，避免特权操作跟随链接越界。 */
+export function assertNoSymlinkComponents(target) {
+  const abs = path.resolve(target);
+  const root = path.parse(abs).root;
+  let current = root;
+  for (const part of abs.slice(root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    let stat;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (err) {
+      if (err.code === 'ENOENT') break;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) throw new PathError(`路径包含符号链接：${current}`);
+  }
+  return abs;
+}
+
 /** 校验父目录 realpath 后仍在前缀内（防符号链接逃逸） */
 export function assertRealWithin(base, target) {
   const abs = assertWithin(base, target);
+  assertNoSymlinkComponents(abs);
   let probe = abs;
   while (!fs.existsSync(probe)) {
     const parent = path.dirname(probe);
@@ -59,8 +79,10 @@ export async function resolveGid(group) {
   return Number.isFinite(gid) ? gid : null;
 }
 
-export async function ensureDir(dir, { mode = 0o755, uid = null, gid = null } = {}) {
+export function ensureDir(dir, { mode = 0o755, uid = null, gid = null } = {}) {
+  assertNoSymlinkComponents(dir);
   fs.mkdirSync(dir, { recursive: true, mode });
+  assertNoSymlinkComponents(dir);
   try { fs.chmodSync(dir, mode); } catch { /* ignore */ }
   if (uid !== null) {
     try { fs.chownSync(dir, uid, gid ?? uid); } catch { /* ignore */ }
@@ -71,9 +93,11 @@ export async function ensureDir(dir, { mode = 0o755, uid = null, gid = null } = 
 /** 原子写：先写临时文件再 rename，避免 nginx 读到半个文件 */
 export function writeAtomic(file, content, { mode = 0o644, uid = null, gid = null } = {}) {
   const dir = path.dirname(file);
+  assertNoSymlinkComponents(file);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}`);
-  fs.writeFileSync(tmp, content, { mode });
+  assertNoSymlinkComponents(file);
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  fs.writeFileSync(tmp, content, { mode, flag: 'wx' });
   try { fs.chmodSync(tmp, mode); } catch { /* ignore */ }
   if (uid !== null) {
     try { fs.chownSync(tmp, uid, gid ?? uid); } catch { /* ignore */ }
@@ -111,10 +135,12 @@ export function ensureSymlink(target, link) {
 
 /** 读取文件末尾 N 行（最大 1MB，避免大日志拖垮内存） */
 export function readTail(file, lines = 200, maxBytes = 1024 * 1024) {
-  const stat = fs.statSync(file);
-  const size = Math.min(stat.size, maxBytes);
-  const fd = fs.openSync(file, 'r');
+  assertNoSymlinkComponents(file);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new PathError(`不是普通文件：${file}`);
+    const size = Math.min(stat.size, maxBytes);
     const buf = Buffer.alloc(size);
     fs.readSync(fd, buf, 0, size, stat.size - size);
     return buf.toString('utf8').split('\n').filter(Boolean).slice(-lines);

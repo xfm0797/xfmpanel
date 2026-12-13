@@ -8,7 +8,7 @@ import { findSession, touchSession, SESSION_COOKIE, revokeSession } from '../ser
 import { getUserById, hasPermission } from '../services/users.js';
 import { errors, HttpError } from '../lib/errors.js';
 import { flushContextAudit } from '../services/audit.js';
-import { config } from '../config.js';
+import { config, isHttpsRequest } from '../config.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('security');
@@ -30,7 +30,15 @@ export async function sessionLoader(ctx) {
   }
   ctx.session = session;
   ctx.user = user;
-  touchSession(session);
+  const expiresAt = touchSession(session);
+  if (expiresAt) {
+    ctx.session = { ...session, expires_at: expiresAt, last_seen_at: new Date().toISOString() };
+    ctx.setCookie(SESSION_COOKIE, token, {
+      maxAge: Math.max(60, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000)),
+      expires: expiresAt,
+      secure: isHttpsRequest(ctx.req),
+    });
+  }
 }
 
 const buckets = new Map();

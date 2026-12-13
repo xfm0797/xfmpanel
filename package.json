@@ -13,7 +13,8 @@
     "agent": "node agent/src/agent.js",
     "migrate": "node scripts/migrate.js",
     "reset-admin": "node scripts/reset-admin.js",
-    "test": "node tests/run.mjs"
+    "test": "node tests/run.mjs",
+    "test:regression": "node tests/regression.mjs"
   },
   "dependencies": {},
   "license": "MIT"

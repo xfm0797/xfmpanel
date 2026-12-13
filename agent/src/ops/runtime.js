@@ -216,13 +216,12 @@ export const runtimeOps = {
         await run('systemctl', ['enable', 'redis-server'], { timeout: 30_000 });
         await run('systemctl', ['restart', 'redis-server'], { timeout: 60_000 });
         await verifyService('redis-server', emit);
-        emit.log('info', 'Redis 已设置随机密码，可在「网站环境 → 详情」查看');
+        emit.log('info', 'Redis 已设置随机密码并写入 /etc/redis/xfmpanel.conf');
         result = {
           serviceName: 'redis-server',
           configPath: '/etc/redis/xfmpanel.conf',
           installPath: '/var/lib/redis',
           resolvedVersion: version,
-          credentials: { password },
         };
       } else {
         emit.progress(25, '安装 Node.js');

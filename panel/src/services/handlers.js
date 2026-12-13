@@ -270,8 +270,10 @@ export const handlers = {
     if (backup) {
       try {
         const res = await callAgent('site.backup', { slug: site.slug, root: site.rootPath }, agentHooks(ctx));
-        db.run('INSERT INTO backups (site_id, path, size_bytes, status, created_at) VALUES (?, ?, ?, ?, ?)', [
-          siteId, res.path, Number(res.sizeBytes) || 0, 'success', nowIso(),
+        db.run(`INSERT INTO backups
+          (site_id, site_slug, site_name, site_domain, path, size_bytes, status, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [
+          siteId, site.slug, site.name, site.domain, res.path, Number(res.sizeBytes) || 0, 'success', nowIso(),
         ]);
         ctx.log('info', `已备份到 ${res.path}`);
       } catch (err) {
@@ -424,6 +426,9 @@ export const handlers = {
     const db = getDb();
     const site = getSite(siteId);
     try {
+      if (!certPem || !keyPem) {
+        throw new Error('证书内容未持久化保存，面板重启后请重新上传证书和私钥');
+      }
       const res = await callAgent('cert.upload', { slug, domain, certPem, keyPem, chainPem }, agentHooks(ctx));
 
       let notAfter = null;

@@ -5,8 +5,32 @@
  */
 
 import { spawn } from 'node:child_process';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const DEFAULT_TIMEOUT = 10 * 60 * 1000;
+const MAX_OUTPUT_CHARS = 1024 * 1024;
+const MAX_LINE_CHARS = 64 * 1024;
+const execContext = new AsyncLocalStorage();
+
+export function withExecSignal(signal, fn) {
+  return execContext.run({ signal }, fn);
+}
+
+function appendTail(current, chunk) {
+  const next = current + chunk;
+  return next.length > MAX_OUTPUT_CHARS ? next.slice(-MAX_OUTPUT_CHARS) : next;
+}
+
+function killProcessGroup(child) {
+  if (!child.pid) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+      return;
+    } catch { /* 直接子进程可能已退出，继续尝试普通 kill */ }
+  }
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+}
 
 export class ExecError extends Error {
   constructor(cmd, args, code, stderr, stdout) {
@@ -30,21 +54,33 @@ export function run(cmd, args = [], opts = {}) {
   const {
     timeout = DEFAULT_TIMEOUT, onLine, env, cwd, allowFailure = false, input,
   } = opts;
+  const signal = opts.signal ?? execContext.getStore()?.signal;
 
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
       env: { ...process.env, ...(env || {}), DEBIAN_FRONTEND: 'noninteractive' },
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
     });
 
     let stdout = '';
     let stderr = '';
     let timer = null;
+    let timedOut = false;
+    let aborted = false;
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessGroup(child);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
 
     if (timeout > 0) {
       timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        timedOut = true;
+        killProcessGroup(child);
       }, timeout);
     }
 
@@ -52,7 +88,7 @@ export function run(cmd, args = [], opts = {}) {
       let buf = '';
       stream.setEncoding('utf8');
       stream.on('data', (chunk) => {
-        if (tag === 'stdout') stdout += chunk; else stderr += chunk;
+        if (tag === 'stdout') stdout = appendTail(stdout, chunk); else stderr = appendTail(stderr, chunk);
         if (!onLine) return;
         buf += chunk;
         let idx = buf.indexOf('\n');
@@ -61,6 +97,10 @@ export function run(cmd, args = [], opts = {}) {
           buf = buf.slice(idx + 1);
           if (line) onLine(line, tag);
           idx = buf.indexOf('\n');
+        }
+        while (buf.length > MAX_LINE_CHARS) {
+          onLine(`${buf.slice(0, MAX_LINE_CHARS)}…`, tag);
+          buf = buf.slice(MAX_LINE_CHARS);
         }
       });
     };
@@ -73,12 +113,19 @@ export function run(cmd, args = [], opts = {}) {
 
     child.on('error', (err) => {
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
       reject(new ExecError(cmd, args, -1, err.message, ''));
     });
 
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
-      if (code === 0 || allowFailure) {
+      signal?.removeEventListener('abort', onAbort);
+      if (timedOut || aborted) {
+        const err = new ExecError(cmd, args, code, stderr, stdout);
+        err.code = timedOut ? 'EXEC_TIMEOUT' : 'EXEC_ABORTED';
+        err.message = timedOut ? `${cmd} 执行超时（${timeout}ms），进程组已终止` : `${cmd} 已取消，进程组已终止`;
+        reject(err);
+      } else if (code === 0 || allowFailure) {
         resolve({ code, stdout, stderr });
       } else {
         reject(new ExecError(cmd, args, code, stderr, stdout));

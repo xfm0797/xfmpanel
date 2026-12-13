@@ -19,6 +19,7 @@ import { ops } from './ops/index.js';
 import { verifyRequest } from './lib/security.js';
 import { FRAME, PROTOCOL_VERSION } from '../../shared/protocol.js';
 import { PATHS } from '../../shared/paths.js';
+import { withExecSignal } from './lib/exec.js';
 
 const SOCKET_PATH = process.env.XFMP_AGENT_SOCKET || PATHS.AGENT_SOCKET;
 const SECRET_FILE = process.env.XFMP_AGENT_SECRET_FILE || PATHS.AGENT_SECRET;
@@ -74,6 +75,8 @@ function ensureSocketDir() {
 function handleConnection(socket) {
   socket.setEncoding('utf8');
   socket.setNoDelay(true);
+  const controller = new AbortController();
+  socket.once('close', () => controller.abort());
   let buffer = '';
   let started = false;
 
@@ -129,7 +132,10 @@ function handleConnection(socket) {
         progress: (pct, message) => send({ type: FRAME.PROGRESS, progress: pct, message }),
       };
 
-      const data = await op.run(args, emitter, { socket });
+      const data = await withExecSignal(
+        controller.signal,
+        () => op.run(args, emitter, { socket, signal: controller.signal }),
+      );
       send({ type: FRAME.RESULT, data: data ?? null });
       log('info', `${req.op} 成功 (${Date.now() - t0}ms)`);
     } catch (err) {

@@ -108,7 +108,7 @@ export const certOps = {
       await run('certbot', args, {
         timeout: 10 * 60 * 1000,
         onLine: (line, stream) => {
-          out += `${line}\n`;
+          out = `${out}${line}\n`.slice(-64_000);
           if (!line.trim()) return;
           if (/error|failed|challenge|unauthorized|timeout|rate limit/i.test(line)) {
             emit.log('warn', line.slice(0, 400));
