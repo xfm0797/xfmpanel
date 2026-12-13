@@ -43,6 +43,30 @@ export function assertRealWithin(base, target) {
   return abs;
 }
 
+/**
+ * 逐段 lstat 校验：任一存在的路径组件是符号链接则拒绝。
+ * 比 realpath 更强——realpath 会“穿透”链接得到真实路径，
+ * 而这里直接禁止链接出现在路径中，从根上堵住 symlink 逃逸。
+ */
+export function assertNoSymlink(target) {
+  const abs = path.resolve(target);
+  const root = path.parse(abs).root || '/';
+  let cur = root;
+  for (const part of abs.split(path.sep)) {
+    if (!part) continue;
+    cur = path.join(cur, part);
+    let st;
+    try { st = fs.lstatSync(cur); } catch {
+      // 组件尚不存在：允许（后续会创建）；其父链已在之前的迭代中校验过
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      throw new PathError(`路径包含符号链接，已拒绝访问：${cur}`);
+    }
+  }
+  return abs;
+}
+
 export async function resolveUid(user) {
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(user)) throw new PathError('非法用户名');
   const res = await runCapture('id', ['-u', user]);
@@ -60,6 +84,7 @@ export async function resolveGid(group) {
 }
 
 export async function ensureDir(dir, { mode = 0o755, uid = null, gid = null } = {}) {
+  assertNoSymlink(dir);
   fs.mkdirSync(dir, { recursive: true, mode });
   try { fs.chmodSync(dir, mode); } catch { /* ignore */ }
   if (uid !== null) {
@@ -70,6 +95,7 @@ export async function ensureDir(dir, { mode = 0o755, uid = null, gid = null } = 
 
 /** 原子写：先写临时文件再 rename，避免 nginx 读到半个文件 */
 export function writeAtomic(file, content, { mode = 0o644, uid = null, gid = null } = {}) {
+  assertNoSymlink(file);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}`);
@@ -91,6 +117,7 @@ export function readIfExists(file) {
 }
 
 export function removeIfExists(file) {
+  assertNoSymlink(file);
   try {
     fs.unlinkSync(file);
     return true;
@@ -111,9 +138,11 @@ export function ensureSymlink(target, link) {
 
 /** 读取文件末尾 N 行（最大 1MB，避免大日志拖垮内存） */
 export function readTail(file, lines = 200, maxBytes = 1024 * 1024) {
+  assertNoSymlink(file);
   const stat = fs.statSync(file);
   const size = Math.min(stat.size, maxBytes);
-  const fd = fs.openSync(file, 'r');
+  // O_NOFOLLOW：最终文件若是符号链接则打开失败，双保险
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
     const buf = Buffer.alloc(size);
     fs.readSync(fd, buf, 0, size, stat.size - size);

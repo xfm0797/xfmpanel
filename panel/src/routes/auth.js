@@ -11,7 +11,7 @@ import { getDb, nowIso } from '../db/index.js';
 import { createSession, revokeSession, SESSION_COOKIE } from '../services/sessions.js';
 import { getUserByUsername, getUserById, permissionsOf, changeOwnPassword } from '../services/users.js';
 import { record } from '../services/audit.js';
-import { verifyPassword } from '../lib/crypto.js';
+import { verifyPassword, hashPassword } from '../lib/crypto.js';
 import { errors, HttpError } from '../lib/errors.js';
 import { requireLogin } from '../http/security.js';
 import { config, isHttpsRequest } from '../config.js';
@@ -21,6 +21,9 @@ import { assertString } from '../../../shared/validate.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('auth');
+
+// 固定假哈希：用户不存在时也执行一次密码校验，消除账号枚举的时序侧信道
+const DUMMY_HASH = hashPassword(`dummy-timing-${Math.random().toString(36).slice(2)}`);
 
 function throttleKeys(ip, username) {
   // 只按“IP”和“IP+用户名”计数：不再按用户名全局计数，
@@ -40,6 +43,11 @@ async function checkThrottle(keys) {
       throw new HttpError('ACCOUNT_LOCKED', {
         message: `尝试次数过多，请 ${mins} 分钟后再试`,
       });
+    }
+    // 滑动窗口：超过锁定窗口无新失败则重置，避免历史失败永久累计
+    if (now - new Date(row.first_at).getTime() > config.loginLockMinutes * 60000) {
+      db.run('DELETE FROM login_throttle WHERE key = ?', [key]);
+      continue;
     }
     maxCount = Math.max(maxCount, Number(row.count) || 0);
   }
@@ -65,7 +73,7 @@ function bumpThrottle(keys) {
     const blocked = count >= maxAttempts
       ? new Date(Date.now() + config.loginLockMinutes * 60000).toISOString()
       : null;
-    db.run('UPDATE login_throttle SET count = ?, blocked_until = ? WHERE key = ?', [count, blocked, key]);
+    db.run('UPDATE login_throttle SET count = ?, first_at = ?, blocked_until = ? WHERE key = ?', [count, now.toISOString(), blocked, key]);
   }
 }
 
@@ -107,40 +115,31 @@ export function registerAuthRoutes(app) {
     await checkThrottle(keys);
 
     const user = getUserByUsername(username);
-    const fail = (reason, shouldAudit = true) => {
-      bumpThrottle(keys);
-      if (shouldAudit) {
-        record({
-          actor: { id: user?.id, username },
-          action: AUDIT_ACTIONS.LOGIN_FAILED,
-          resource: 'auth',
-          result: 'failed',
-          detail: { reason },
-          ip: ctx.ip,
-          ua: ctx.ua,
-        });
-      }
-      throw new HttpError('AUTH_FAILED', { message: '用户名或密码错误' });
-    };
+    // 无论用户是否存在/是否禁用，都执行一次密码校验：
+    // 不存在时用固定假哈希，消除账号枚举的时序与响应码差异。
+    const passwordOk = user
+      ? verifyPassword(password, user.password_hash)
+      : verifyPassword(password, DUMMY_HASH);
 
-    if (!user) fail('user_not_found');
-    if (user.status !== 'active') {
+    if (!user || !passwordOk || user.status !== 'active') {
+      const reason = !user ? 'user_not_found' : (!passwordOk ? 'bad_password' : 'disabled');
+      // 审计区分原因（管理员可见），但对外统一返回 401
+      if (user && !passwordOk) {
+        // 只记录失败次数用于审计，不再按账号硬锁：硬锁会被用来锁死管理员。
+        const attempts = Number(user.failed_attempts) + 1;
+        getDb().run('UPDATE users SET failed_attempts = ? WHERE id = ?', [attempts, user.id]);
+      }
+      bumpThrottle(keys);
       record({
-        actor: { id: user.id, username },
+        actor: { id: user?.id, username },
         action: AUDIT_ACTIONS.LOGIN_FAILED,
         resource: 'auth',
         result: 'failed',
-        detail: { reason: 'disabled' },
+        detail: { reason },
         ip: ctx.ip,
         ua: ctx.ua,
       });
-      throw new HttpError('FORBIDDEN', { message: '账号已被禁用，请联系管理员' });
-    }
-    if (!verifyPassword(password, user.password_hash)) {
-      // 只记录失败次数用于审计，不再按账号硬锁：硬锁会被用来锁死管理员。
-      const attempts = Number(user.failed_attempts) + 1;
-      getDb().run('UPDATE users SET failed_attempts = ? WHERE id = ?', [attempts, user.id]);
-      fail('bad_password');
+      throw new HttpError('AUTH_FAILED', { message: '用户名或密码错误' });
     }
 
     clearThrottle(keys);

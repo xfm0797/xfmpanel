@@ -283,6 +283,12 @@ export const handlers = {
       await callAgent('site.remove', { slug: site.slug, siteUser: site.siteUser, keepFiles }, agentHooks(ctx));
 
       db.tx(() => {
+        // 先写入站点快照：站点删除后 site_id 会被置空（ON DELETE SET NULL），
+        // 但备份记录与 slug/name/domains 快照保留，避免备份成为孤儿。
+        db.run(
+          `UPDATE backups SET site_slug = ?, site_name = ?, site_domains = ? WHERE site_id = ?`,
+          [site.slug, site.name, JSON.stringify(site.domains || []), siteId],
+        );
         db.run('DELETE FROM certificates WHERE site_id = ?', [siteId]);
         db.run('DELETE FROM site_domains WHERE site_id = ?', [siteId]);
         db.run('DELETE FROM sites WHERE id = ?', [siteId]);

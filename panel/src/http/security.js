@@ -8,7 +8,7 @@ import { findSession, touchSession, SESSION_COOKIE, revokeSession } from '../ser
 import { getUserById, hasPermission } from '../services/users.js';
 import { errors, HttpError } from '../lib/errors.js';
 import { flushContextAudit } from '../services/audit.js';
-import { config } from '../config.js';
+import { config, isHttpsRequest } from '../config.js';
 import { createLogger } from '../lib/logger.js';
 
 const log = createLogger('security');
@@ -30,7 +30,15 @@ export async function sessionLoader(ctx) {
   }
   ctx.session = session;
   ctx.user = user;
-  touchSession(session);
+  // 滑动续期：服务端过期时间刷新后，同步刷新 Cookie 的 maxAge，
+  // 避免“DB 已续期但浏览器 Cookie 先过期”的不一致。
+  const renewed = touchSession(session);
+  if (renewed) {
+    ctx.setCookie(SESSION_COOKIE, token, {
+      maxAge: Math.max(60, Math.floor((new Date(renewed).getTime() - Date.now()) / 1000)),
+      secure: isHttpsRequest(ctx.req),
+    });
+  }
 }
 
 const buckets = new Map();

@@ -47,11 +47,12 @@ export function findSession(token) {
 
 export function touchSession(session) {
   const last = new Date(session.last_seen_at).getTime();
-  if (Date.now() - last < TOUCH_INTERVAL_MS) return;
+  if (Date.now() - last < TOUCH_INTERVAL_MS) return null;
   const expires = new Date(Date.now() + sessionTtlHours() * 3600 * 1000).toISOString();
   getDb().run('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?', [
     nowIso(), expires, session.id,
   ]);
+  return expires;
 }
 
 export function revokeSession(token) {

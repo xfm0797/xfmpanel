@@ -23,6 +23,61 @@ const listeners = new Map(); // taskId -> Set<fn>
 const seqs = new Map(); // taskId -> last seq
 const running = new Set();
 
+// 任一层级出现这些字段都视为敏感：不落库、不对外暴露。
+const SECRET_KEYS = new Set([
+  'certPem', 'keyPem', 'chainPem', 'privateKey',
+  'password', 'credentials', 'secret', 'token',
+]);
+
+/** 深拷贝并移除敏感字段（用于对外 DTO 与结果落库前清洗） */
+function scrubSecrets(value) {
+  if (Array.isArray(value)) return value.map(scrubSecrets);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SECRET_KEYS.has(k)) continue;
+      out[k] = scrubSecrets(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+// 仅在内存中暂存敏感字段：DB 保存脱敏 payload，执行时再合并回来。
+// 面板重启后未执行的任务会丢失这部分内存状态，需由用户重新提交。
+const taskSecrets = new Map(); // taskId -> { ...secrets }
+
+/** 剥离 payload 顶层敏感字段，返回可落库的 clean 与内存态 secrets */
+function extractSecrets(payload) {
+  const obj = payload && typeof payload === 'object' ? payload : {};
+  const secrets = {};
+  const clean = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (SECRET_KEYS.has(k)) secrets[k] = v;
+    else clean[k] = v;
+  }
+  return { clean, secrets };
+}
+
+function restoreSecrets(task) {
+  const secrets = taskSecrets.get(task.id);
+  if (secrets && task.payload && typeof task.payload === 'object') {
+    task.payload = { ...task.payload, ...secrets };
+  }
+  return task;
+}
+
+function clearTaskSecrets(id) {
+  taskSecrets.delete(id);
+}
+
+/** 清理已不在 DB 中的任务的内存秘密（防泄漏） */
+function sweepTaskSecrets() {
+  for (const id of taskSecrets.keys()) {
+    if (!getDb().get('SELECT id FROM tasks WHERE id = ?', [id])) taskSecrets.delete(id);
+  }
+}
+
 export function onTaskEvent(taskId, fn) {
   if (!listeners.has(taskId)) listeners.set(taskId, new Set());
   listeners.get(taskId).add(fn);
@@ -74,8 +129,9 @@ function mapTask(row) {
     status: row.status,
     priority: row.priority,
     progress: row.progress,
-    payload: parseJson(row.payload, {}),
-    result: parseJson(row.result, null),
+    // 对外 DTO 再做一次脱敏，防御历史数据或旁路写入带来的泄露
+    payload: scrubSecrets(parseJson(row.payload, {})),
+    result: scrubSecrets(parseJson(row.result, null)),
     error: row.error,
     createdBy: row.created_by,
     startedAt: row.started_at,
@@ -146,11 +202,14 @@ export function createTask({
 
   const id = uuid();
   const now = nowIso();
+  // 敏感字段（证书私钥、服务密码等）不入 SQLite，仅在内存中随任务传递
+  const { clean, secrets } = extractSecrets(payload);
+  if (Object.keys(secrets).length) taskSecrets.set(id, secrets);
   getDb().run(
     `INSERT INTO tasks (id, type, target_type, target_id, title, status, priority, payload, created_by, created_at)
      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
     [id, type, targetType, targetId != null ? String(targetId) : null, title,
-      priority, JSON.stringify(payload), createdBy, now],
+      priority, JSON.stringify(clean), createdBy, now],
   );
   return getTask(id);
 }
@@ -178,6 +237,7 @@ export function cancelTask(id, actor) {
     }
     rollbackCanceledTask(task);
   });
+  clearTaskSecrets(id);
   pushEvent(task, 'warn', `任务被 ${actor?.username || 'system'} 取消`);
   notifyFinished(id);
   return getTask(id);
@@ -261,7 +321,7 @@ async function executeTask(task) {
     const result = await handlers[task.type](ctx);
     getDb().run(
       'UPDATE tasks SET status = ?, progress = 100, result = ?, finished_at = ? WHERE id = ?',
-      ['success', JSON.stringify(result ?? null), nowIso(), task.id],
+      ['success', JSON.stringify(scrubSecrets(result ?? null)), nowIso(), task.id],
     );
     pushEvent(task, 'success', '任务完成');
   } catch (err) {
@@ -272,6 +332,7 @@ async function executeTask(task) {
     pushEvent(task, 'error', `任务失败：${err.message || err}`);
     log.error(`任务 ${task.id} (${task.type}) 失败`, { message: err.message, stack: err.stack });
   } finally {
+    clearTaskSecrets(task.id);
     running.delete(task.id);
     notifyFinished(task.id);
   }
@@ -294,7 +355,7 @@ function tick() {
     );
     if (Number(claimed.changes) !== 1) continue;
     running.add(row.id);
-    const task = getTask(row.id);
+    const task = restoreSecrets(getTask(row.id));
     executeTask(task).catch((err) => log.error('任务执行器异常', { message: err.message }));
   }
 }
@@ -367,6 +428,7 @@ export function cleanupOldTasks() {
   );
   // 同步清理失去宿主任务的孤立事件，避免 task_events 无限增长
   db.run('DELETE FROM task_events WHERE task_id NOT IN (SELECT id FROM tasks)');
+  sweepTaskSecrets();
   return res.changes;
 }
 

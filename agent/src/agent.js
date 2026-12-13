@@ -17,6 +17,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { ops } from './ops/index.js';
 import { verifyRequest } from './lib/security.js';
+import { execSignalStore } from './lib/exec.js';
 import { FRAME, PROTOCOL_VERSION } from '../../shared/protocol.js';
 import { PATHS } from '../../shared/paths.js';
 
@@ -120,6 +121,12 @@ function handleConnection(socket) {
 
     active += 1;
     const t0 = Date.now();
+    // 连接级取消：面板断连/超时 → abort → exec 层终止整个子进程组，
+    // 避免“面板已超时、agent 仍在改系统”。
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    socket.once('close', onAbort);
+    socket.once('error', onAbort);
     try {
       const args = op.validate ? op.validate(req.args ?? {}) : req.args ?? {};
       send({ type: FRAME.READY, op: req.op });
@@ -129,7 +136,8 @@ function handleConnection(socket) {
         progress: (pct, message) => send({ type: FRAME.PROGRESS, progress: pct, message }),
       };
 
-      const data = await op.run(args, emitter, { socket });
+      const data = await execSignalStore.run(controller.signal, () =>
+        op.run(args, emitter, { socket, signal: controller.signal }));
       send({ type: FRAME.RESULT, data: data ?? null });
       log('info', `${req.op} 成功 (${Date.now() - t0}ms)`);
     } catch (err) {
@@ -140,6 +148,8 @@ function handleConnection(socket) {
         message: err.message || '执行失败',
       });
     } finally {
+      socket.off?.('close', onAbort);
+      socket.off?.('error', onAbort);
       active -= 1;
       socket.end();
     }
